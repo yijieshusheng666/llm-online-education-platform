@@ -1,0 +1,34 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---- 测试与缓存 ----
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# ---- 本地配置与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- 运行期数据（数据库、密钥、上传文件与索引）----
+var/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# ---- 工具 / IDE / 系统 ----
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
