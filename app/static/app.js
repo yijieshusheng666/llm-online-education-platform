@@ -121,15 +121,18 @@
     document.getElementById("topAvatar").textContent = initial;
 
     applyRoleVisibility();
+    updateChatAccess();
     await loadCourses();
     bindEvents();
     switchView(defaultView());
+    document.getElementById("app").inert = false;
   }
 
   function defaultView() {
     const r = state.user.role;
     if (r === "STUDENT") return "chat";
     if (r === "TEACHER" || r === "ASSISTANT") return "review";
+    if (r === "COURSE_ADMIN") return "assignments";
     if (r === "MODERATOR") return "moderation";
     if (r === "ADMIN") return "ops";
     return "chat";
@@ -138,17 +141,30 @@
   function applyRoleVisibility() {
     const r = state.user.role;
     const allow = {
-      chat: ["STUDENT", "TEACHER", "ASSISTANT", "COURSE_ADMIN"],
+      chat: ["STUDENT", "TEACHER", "ASSISTANT"],
       assignments: ["STUDENT", "TEACHER", "ASSISTANT", "COURSE_ADMIN"],
       analytics: ["STUDENT", "TEACHER", "ASSISTANT", "COURSE_ADMIN"],
       review: ["TEACHER", "ASSISTANT"],
-      moderation: ["MODERATOR", "ADMIN"],
+      moderation: ["MODERATOR", "ADMIN", "COURSE_ADMIN"],
       ops: ["ADMIN"],
     };
     document.querySelectorAll(".tab").forEach((t) => {
       const v = t.dataset.view;
       t.hidden = !(allow[v] || []).includes(r);
     });
+    document.getElementById("conversationSection").hidden = !allow.chat.includes(r);
+    document.getElementById("analyticsTabs").hidden = r !== "STUDENT";
+    if (r !== "STUDENT") {
+      document.querySelector("#view-analytics h1").textContent = "班级学情";
+      document.querySelector("#view-analytics .hint").textContent = "选择班级查看当日快照，包括掌握度分布、作业进度和常见错题。";
+    }
+  }
+
+  function updateChatAccess() {
+    const pending = state.user.role === "STUDENT" && !state.user.guardian_confirmed;
+    document.getElementById("guardianNotice").hidden = !pending;
+    document.getElementById("chatForm").hidden = pending || state.user.role === "COURSE_ADMIN";
+    document.querySelector(".suggests").hidden = document.getElementById("chatForm").hidden;
   }
 
   async function loadCourses() {
@@ -205,7 +221,10 @@
     if (view === "review") loadReviewList();
     if (view === "moderation") loadModeration();
     if (view === "ops") loadOps("usage");
-    if (view === "analytics") loadAnalytics("mastery");
+    if (view === "analytics") {
+      if (state.user.role === "STUDENT") loadAnalytics("mastery");
+      else loadClassReport();
+    }
   }
 
   function setSeg(containerId, kind) {
@@ -227,6 +246,7 @@
 
   /* ---------------- 答疑 ---------------- */
   async function loadConversations() {
+    if (document.getElementById("conversationSection").hidden) return;
     const box = document.getElementById("convList");
     box.innerHTML = "";
     try {
@@ -376,6 +396,7 @@
     if (!state.courseId) { toast("请先选择课程"); return; }
 
     const btn = document.getElementById("btnSend");
+    if (btn.disabled || document.getElementById("chatForm").hidden) return;
     btn.disabled = true;
     input.value = "";
     input.style.height = "";
@@ -470,7 +491,7 @@
     const box = document.getElementById("assignmentList");
     box.innerHTML = skeleton(2);
     try {
-      const data = await api("/api/assignments?course_id=" + (state.courseId || "") + "&size=50");
+      const data = state.courseId ? await api("/api/assignments?course_id=" + state.courseId + "&size=50") : { list: [] };
       state.assignments = data.list;
       if (!data.list.length) {
         box.innerHTML = emptyState("暂无作业", "教师发布作业后会显示在这里。");
@@ -496,6 +517,49 @@
     }
   }
 
+  function readAnswers(content) {
+    try {
+      const data = JSON.parse(content);
+      if (data && data.objective && typeof data.objective === "object") {
+        return { text: data.text || "", objective: data.objective };
+      }
+    } catch { /* 普通文本直接回填 */ }
+    return { text: content || "", objective: {} };
+  }
+
+  function questionFields(q, saved, editable) {
+    const name = "q-" + q.id;
+    const answer = String(saved[q.id] || "");
+    const options = q.qtype === "JUDGE" ? ["正确", "错误"] : q.options;
+    const disabled = editable ? "" : " disabled";
+    if (q.qtype === "SUBJECTIVE") return "";
+    if (q.qtype === "FILL" || !options?.length) {
+      return `<input class="control" data-qid="${q.id}" aria-label="第 ${q.seq} 题答案" placeholder="输入答案" value="${esc(answer)}"${disabled}>`;
+    }
+    const type = q.qtype === "MULTI" ? "checkbox" : "radio";
+    return `<div class="q-options" role="group" aria-label="第 ${q.seq} 题选项">${options.map((option, i) => {
+      const key = q.qtype === "JUDGE" ? ["T", "F"][i] : String.fromCharCode(65 + i);
+      return `<label><input type="${type}" data-qid="${q.id}" name="${name}" value="${key}"${answer.includes(key) ? " checked" : ""}${disabled}>${key}. ${esc(option)}</label>`;
+    }).join("")}</div>`;
+  }
+
+  function bindDownload(container, sub) {
+    const button = container.querySelector("[data-download]");
+    if (!button) return;
+    button.onclick = async () => {
+      try {
+        const res = await fetch(sub.file_path, { headers: { Authorization: "Bearer " + state.token } });
+        if (!res.ok) throw new Error("附件下载失败");
+        const url = URL.createObjectURL(await res.blob());
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = sub.file_name || "作答附件";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      } catch (e) { toast(e.message); }
+    };
+  }
+
   async function openAssignment(a) {
     state.currentAssignment = a;
     document.querySelectorAll("#assignmentList .item").forEach((el, i) =>
@@ -510,6 +574,15 @@
 
     const isStudent = state.user.role === "STUDENT";
     const sub = a.my_submission;
+    let submission;
+    try {
+      if (sub) submission = await api("/api/submissions/" + sub.id);
+    } catch (e) { detailBox.innerHTML = emptyState(e.message); return; }
+    if (state.currentAssignment !== a) return;
+    const saved = readAnswers(submission?.content);
+    const canSubmit = isStudent && submission?.status !== "PUBLISHED";
+    const acceptsText = detail.submit_mode !== "FILE";
+    const acceptsFile = ["FILE", "BOTH"].includes(detail.submit_mode);
 
     let html = `<div class="card-head">
         <div>
@@ -523,26 +596,28 @@
         ${detail.ai_locked ? '<div class="ai-label warn" style="margin:12px 0 0">考试类作业：AI 作答入口已关闭，仅保留材料检索</div>' : ""}
       </div>`;
 
-    if ((detail.rubric || []).length) {
-      html += `<h3>评分标准</h3>
+    const rubric = detail.subjective_rubric || detail.rubric || [];
+    if (rubric.length) {
+      html += `<h3>主观题评分标准</h3>
         <div class="table-wrap"><table><thead><tr><th>维度</th><th class="num">分值</th><th>得分要点</th><th>常见扣分</th></tr></thead><tbody>
-        ${detail.rubric.map((r) => `<tr><td>${esc(r.dimension)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.points)}</td><td>${esc(r.deduction || "—")}</td></tr>`).join("")}
+        ${rubric.map((r) => `<tr><td>${esc(r.dimension)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.points)}</td><td>${esc(r.deduction || "—")}</td></tr>`).join("")}
         </tbody></table></div>`;
     }
 
     if (detail.questions && detail.questions.length) {
       html += `<h3>题目（${detail.questions.length}）</h3><ol class="qlist">` + detail.questions.map((q) =>
         `<li><div class="q-stem">${esc(q.stem)}</div>
-          <div class="q-meta"><span class="badge">${esc(label(QTYPE, q.qtype, q.qtype))}</span><span class="tiny">${esc(q.score)} 分</span><span class="tiny">难度 ${esc(q.difficulty)}</span></div></li>`).join("") + "</ol>";
+          <div class="q-meta"><span class="badge">${esc(label(QTYPE, q.qtype, q.qtype))}</span><span class="tiny">${esc(q.score)} 分</span><span class="tiny">难度 ${esc(q.difficulty)}</span></div>
+          ${questionFields(q, saved.objective, canSubmit && acceptsText)}</li>`).join("") + "</ol>";
     }
 
     if (isStudent) {
       if (sub) {
         html += `<h3>我的提交</h3>
           <p class="muted">状态：<span class="badge">${esc(label(SUBMISSION_STATUS, sub.status, sub.status))}</span>${sub.is_draft ? " 草稿" : ""}${sub.late ? " · 逾期提交" : ""} · ${sub.submitted_at ? esc(fmtTime(sub.submitted_at, true)) : "未提交"}</p>`;
-        try {
-          const s = await api("/api/submissions/" + sub.id);
-          const g = s.grading;
+        {
+          if (submission.file_path) html += '<button class="ghost mini" data-download>下载已保存的附件</button>';
+          const g = submission.grading;
           if (g && !g.pending_review) {
             html += `<div class="card">
               <div class="ai-label warn">AI 预批改，以教师复核为准</div>
@@ -558,63 +633,154 @@
           } else if (g && g.pending_review) {
             html += `<p class="tiny">${esc(g.notice || "")}</p>`;
           }
-        } catch (e) { /* 忽略 */ }
+        }
       }
-      html += `<h3>提交作答</h3>
-        <textarea id="subContent" class="control" rows="6" placeholder="输入你的作答内容（可先保存草稿）"></textarea>
-        <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
-          <span class="tiny" id="subCount">0 字</span>
-          <span style="flex:1"></span>
-          <button class="ghost" id="btnDraft">保存草稿</button>
-          <button class="primary" id="btnSubmit">提交</button>
-        </div>`;
-    } else {
+      if (canSubmit) {
+        html += `<h3>提交作答</h3>
+          ${acceptsText ? `<textarea id="subContent" class="control" aria-label="文字作答" rows="5" placeholder="输入文字作答或解题思路">${esc(saved.text)}</textarea>` : ""}
+          ${acceptsFile ? `<label class="sub-file">作答附件${submission?.file_path ? "（重新选择将替换已保存的文件）" : acceptsText ? "（选填）" : "（提交时必填）"}
+            <input type="file" id="subFile"></label>` : ""}
+          <div class="sub-actions">
+            <span class="tiny" id="subCount" aria-live="polite"></span>
+            ${!sub || sub.is_draft ? '<button class="ghost" id="btnDraft">保存草稿</button>' : ""}
+            <button class="primary" id="btnSubmit">${sub && !sub.is_draft ? "重新提交" : "提交"}</button>
+          </div>`;
+      } else if (saved.text) {
+        html += `<h3>文字作答</h3><div class="answer-box">${esc(saved.text)}</div>`;
+      }
+    } else if (state.user.role !== "COURSE_ADMIN") {
       html += `<p class="tiny">教师视图：请到「批改复核」页处理提交。</p>`;
     }
 
     detailBox.innerHTML = html;
     detailBox.scrollTop = 0;
 
-    if (isStudent) {
-      const ta = document.getElementById("subContent");
-      const cnt = document.getElementById("subCount");
-      ta.addEventListener("input", () => { cnt.textContent = ta.value.length + " 字"; });
-      document.getElementById("btnDraft").onclick = () => submitWork(a.id, true);
-      document.getElementById("btnSubmit").onclick = () => submitWork(a.id, false);
-    }
-  }
+    bindDownload(detailBox, submission);
+    if (!canSubmit) return;
+    const ta = detailBox.querySelector("#subContent");
+    const count = detailBox.querySelector("#subCount");
+    const fields = [...detailBox.querySelectorAll("[data-qid]")];
+    const questions = new Set(fields.map((el) => el.dataset.qid));
+    const collect = () => {
+      const objective = {};
+      for (const field of fields) {
+        if (field.type !== "text" && !field.checked) continue;
+        const id = field.dataset.qid;
+        if (field.value.trim()) objective[id] = (objective[id] || "") + field.value.trim();
+      }
+      return objective;
+    };
+    const update = () => {
+      const parts = [];
+      if (questions.size && acceptsText) parts.push(`已答 ${Object.keys(collect()).length} / ${questions.size} 题`);
+      if (ta) parts.push(ta.value.length + " 字");
+      count.textContent = parts.join(" · ");
+    };
+    fields.forEach((el) => el.addEventListener("input", update));
+    ta?.addEventListener("input", update);
+    update();
 
-  async function submitWork(assignmentId, draft) {
-    const content = document.getElementById("subContent").value;
-    if (!draft && !content.trim()) { toast("作答内容不能为空"); return; }
-    const fd = new FormData();
-    fd.append("content", content);
-    fd.append("idempotency_key", "sub-" + assignmentId + "-" + state.user.id + "-" + (draft ? "draft" : Date.now()));
-    try {
-      const res = await fetch("/api/assignments/" + assignmentId + "/submissions", {
-        method: "POST",
-        headers: { Authorization: "Bearer " + state.token, "Idempotency-Key": "sub-" + assignmentId + "-" + Date.now() },
-        body: fd,
-      });
-      const j = await res.json();
-      if (j.code !== 0) { toast(j.message); return; }
-      toast(j.data.message || "已提交");
-      await loadAssignments();
-      const fresh = await api("/api/assignments?course_id=" + (state.courseId || ""));
-      state.assignments = fresh.list;
-      const na = fresh.list.find((x) => x.id === assignmentId);
-      if (na) openAssignment(na);
-    } catch (e) { toast(e.message); }
+    async function submitWork(draft) {
+      const text = ta?.value || "";
+      const objective = collect();
+      const file = detailBox.querySelector("#subFile")?.files[0];
+      if (!draft && !file && !submission?.file_path && !text.trim() && !Object.keys(objective).length) {
+        toast(acceptsText ? "请先作答" : "请上传作答附件");
+        return;
+      }
+      const fd = new FormData();
+      fd.append("is_draft", String(draft));
+      if (acceptsText) fd.append("content", questions.size ? JSON.stringify({ text, objective }) : text);
+      if (file) fd.append("file", file);
+      const actions = detailBox.querySelectorAll(".sub-actions button");
+      actions.forEach((b) => b.disabled = true);
+      try {
+        const result = await api("/api/assignments/" + a.id + "/submissions", {
+          method: "POST", headers: { "Idempotency-Key": "sub-" + a.id + "-" + Date.now() }, body: fd,
+        });
+        toast(result.message || "已保存");
+        await loadAssignments();
+        const fresh = state.assignments.find((item) => item.id === a.id);
+        if (fresh && state.currentAssignment === a) await openAssignment(fresh);
+      } catch (e) { toast(e.message); }
+      finally { actions.forEach((b) => b.disabled = false); }
+    }
+    detailBox.querySelector("#btnDraft")?.addEventListener("click", () => submitWork(true));
+    detailBox.querySelector("#btnSubmit").onclick = () => submitWork(false);
   }
 
   /* ---------------- 学情 ---------------- */
+  let reportRequest = 0;
+  async function loadClassReport(classId) {
+    const request = ++reportRequest;
+    const courseId = state.courseId;
+    const body = document.getElementById("analyticsBody");
+    const select = document.getElementById("classSelect");
+    const filter = document.getElementById("classFilter");
+    const date = document.getElementById("snapshotDate");
+    body.innerHTML = skeleton(3);
+    date.textContent = "";
+    try {
+      if (!classId) {
+        filter.hidden = true;
+        const classes = courseId ? await api("/api/analytics/classes?course_id=" + courseId) : [];
+        if (request !== reportRequest) return;
+        if (!classes.length) { body.innerHTML = emptyState("当前课程暂无可查看的班级"); return; }
+        select.replaceChildren(...classes.map((c) => new Option(c.name, c.id)));
+        filter.hidden = false;
+        classId = select.value;
+      }
+      const data = await api("/api/analytics/report?scope_type=CLASS&scope_id=" + classId + "&course_id=" + courseId);
+      if (request !== reportRequest) return;
+      const report = data.content;
+      const distribution = Object.entries(report.mastery_distribution);
+      const assessed = distribution.reduce((n, [, count]) => n + count, 0);
+      date.textContent = data.stat_date + " 快照 · 计算版本 " + data.calc_version;
+      const metrics = [
+        ["班级人数", report.student_count], ["已评估人数", assessed],
+        ["平均掌握度", report.mastery_average ?? "—"],
+        ["已交 / 应交份数", report.assignment.submitted + " / " + report.assignment.total],
+      ];
+      body.innerHTML = `
+        <div class="kpis">${metrics.map(([name, value]) =>
+          `<div class="kpi metric"><span class="k">${esc(name)}</span><span class="v">${esc(value)}</span></div>`
+        ).join("")}</div>
+        <div class="grid2">
+          <section class="card"><h3>掌握度分布</h3>
+            ${assessed ? distribution.map(([band, count]) => `<div class="bar-row">
+              <div><div class="bar-label">${esc(band)} 分</div>
+                <div class="bar"><i style="width:${100 * count / assessed}%"></i></div></div>
+              <div class="bar-val">${count} 人</div></div>`).join("") : '<p class="muted">暂无可评估的作答记录。</p>'}
+          </section>
+          <section class="card"><h3>常见错题</h3>
+            ${report.common_mistakes.length ? `<div class="table-wrap"><table>
+              <thead><tr><th>知识点</th><th class="num">错题数</th><th class="num">涉及人数</th></tr></thead>
+              <tbody>${report.common_mistakes.map((m) => `<tr><td>${esc(m.name || "未关联知识点")}</td>
+                <td class="num">${m.count}</td><td class="num">${m.students}</td></tr>`).join("")}</tbody>
+            </table></div>` : '<p class="muted">班级暂无错题记录。</p>'}
+          </section>
+        </div>
+        <section class="card"><h3>近期作业进度</h3>
+          ${report.progress_gap.length ? `<div class="table-wrap"><table>
+            <thead><tr><th>作业</th><th class="num">已交</th><th class="num">应交</th><th class="num">未交</th></tr></thead>
+            <tbody>${report.progress_gap.map((a) => `<tr><td>${esc(a.title)}</td>
+              <td class="num">${a.submitted}</td><td class="num">${a.students}</td><td class="num">${a.gap}</td></tr>`).join("")}</tbody>
+          </table></div>` : '<p class="muted">当前课程暂无作业。</p>'}
+        </section>`;
+    } catch (e) {
+      if (request === reportRequest) body.innerHTML = emptyState(e.message);
+    }
+  }
+
   async function loadAnalytics(kind) {
+    const request = ++reportRequest;
     setSeg("analyticsTabs", kind);
     const body = document.getElementById("analyticsBody");
     body.innerHTML = skeleton(3);
     try {
       if (kind === "mastery") {
-        const d = await api("/api/analytics/mastery");
+        const d = await api("/api/analytics/mastery" + (state.courseId ? "?course_id=" + state.courseId : ""));
+        if (request !== reportRequest) return;
         if (!d.items.length) {
           body.innerHTML = `<div class="card">${emptyState("暂无掌握度数据", "完成练习或作业客观题后生成。计算版本：" + d.calc_version)}</div>`;
           return;
@@ -648,7 +814,8 @@
               <td class="tiny">${esc(fmtTime(a.attempted_at, true))}</td></tr>`).join("")}
             </tbody></table></div></div>` : ""}`;
       } else if (kind === "report") {
-        const d = await api("/api/analytics/report?scope_type=PERSONAL");
+        const d = await api("/api/analytics/report?scope_type=PERSONAL" + (state.courseId ? "&course_id=" + state.courseId : ""));
+        if (request !== reportRequest) return;
         const c = d.content;
         body.innerHTML = `<div class="card">
           <div class="ai-label">报告快照 · ${esc(d.stat_date)} · 计算版本 ${esc(d.calc_version || "")}</div>
@@ -664,7 +831,8 @@
           </tbody></table></div>` : '<p class="muted">暂无</p>'}
           <p class="tiny" style="margin-top:12px">快照一经生成不再变更，后续数据变化体现为新的快照。</p></div>`;
       } else if (kind === "mistakes") {
-        const list = await api("/api/analytics/mistakes");
+        const list = await api("/api/analytics/mistakes" + (state.courseId ? "?course_id=" + state.courseId : ""));
+        if (request !== reportRequest) return;
         if (!list.length) { body.innerHTML = `<div class="card">${emptyState("错题本为空", "连续两次答对后自动移出错题本。")}</div>`; return; }
         body.innerHTML = `<div class="card"><h3>错题本（${list.length}）</h3>
           <div class="table-wrap"><table><thead><tr><th>题目</th><th>知识点</th><th>我的作答</th><th>正确答案</th><th class="num">连续答对</th><th></th></tr></thead><tbody>
@@ -712,7 +880,7 @@
     const box = document.getElementById("reviewList");
     box.innerHTML = skeleton(2);
     try {
-      const data = await api("/api/assignments?course_id=" + (state.courseId || "") + "&size=50");
+      const data = state.courseId ? await api("/api/assignments?course_id=" + state.courseId + "&size=50") : { list: [] };
       state.assignments = data.list;
       if (!data.list.length) { box.innerHTML = emptyState("暂无作业"); return; }
       box.innerHTML = "";
@@ -737,6 +905,7 @@
     document.querySelectorAll("#reviewList .item").forEach((el, i) =>
       el.classList.toggle("active", state.assignments[i] && state.assignments[i].id === a.id));
     const panel = document.getElementById("reviewPanel");
+    panel.onkeydown = null;
     panel.innerHTML = skeleton(3);
     try {
       const data = await api("/api/assignments/" + a.id + "/submissions?size=100");
@@ -773,7 +942,7 @@
     try {
       toast("AI 预批改中…", 6000);
       const r = await api("/api/submissions/" + submissionId + "/precheck", { method: "POST" });
-      toast(r.discarded ? ("结果不合规已丢弃：" + r.reason) : "预批改完成，请复核", 4000);
+      toast(r.discarded ? ("转人工评分，" + r.reason) : "预批改完成，请复核", 4000);
       const a = state.assignments.find((x) => x.id === assignmentId);
       if (a) loadSubmissionsFor(a);
     } catch (e) { toast(e.message); }
@@ -781,11 +950,17 @@
 
   async function openReview(gradingId, submissionId, assignment) {
     const panel = document.getElementById("reviewPanel");
+    panel.onkeydown = null;
     panel.innerHTML = skeleton(4);
     try {
       const s = await api("/api/submissions/" + submissionId);
       const g = s.grading || {};
       const items = g.items || [];
+      const manual = g.precheck_status === "FALLBACK";
+      const answers = readAnswers(s.content);
+      const answerLines = items.filter((it) => it.question_id).map((it) =>
+        `${it.dimension}　${answers.objective[it.question_id] || "未作答"}`);
+      if (answers.text) answerLines.push(answers.text);
       const locked = !!g.published;
       const dis = locked ? " disabled" : "";
       panel.innerHTML = `
@@ -794,16 +969,17 @@
         <div class="review-grid">
           <div>
             <h3 style="margin-top:0">原作答</h3>
-            <div class="answer-box">${esc(s.content || "（无文本内容）")}</div>
+            <div class="answer-box">${esc(answerLines.join("\n") || "（无文本内容）")}</div>
+            ${s.file_path ? '<button class="ghost mini" data-download>下载作答附件</button>' : ""}
           </div>
           <div>
-            <h3 style="margin-top:0">AI 分项结果</h3>
+            <h3 style="margin-top:0">${manual ? "人工分项评分" : "AI 分项结果"}</h3>
             <div class="table-wrap"><table><thead><tr><th>维度</th><th class="num">得分 / 满分</th><th>判定理由</th></tr></thead><tbody>
             ${items.map((it, i) => `<tr><td>${esc(it.dimension)}</td>
-              <td class="num score"><input class="score-input" data-idx="${i}" data-ai="${esc(it.score)}" type="number" step="0.5" min="0" max="${esc(it.max_score)}" value="${esc(it.score)}"${dis}> / ${esc(it.max_score)}</td>
+              <td class="num score"><input class="score-input" data-idx="${i}" data-ai="${esc(it.score)}" type="number" step="any" required min="0" max="${esc(it.max_score)}" value="${esc(it.score)}"${dis}> / ${esc(it.max_score)}</td>
               <td class="tiny">${esc(it.reason || "")}</td></tr>`).join("")}
             </tbody></table></div>
-            ${locked ? "" : '<p class="tiny" style="margin:8px 0 0">虚线框为 AI 建议值；修改后转为实线并高亮，保存时记录前后差异。</p>'}
+            ${locked ? "" : '<p class="tiny" style="margin:8px 0 0">请逐项确认得分，保存复核后方可发布。</p>'}
             <div class="total-box" style="margin-top:12px">
               <span class="tb-label">总分</span>
               <input class="score-input" id="reviewTotal" data-ai="${g.total_score ?? 0}" type="number" step="0.5" value="${g.total_score ?? 0}" readonly${dis}>
@@ -823,7 +999,18 @@
           <button class="primary" id="btnSaveReview">保存复核</button>
         </div>`}`;
 
+      bindDownload(panel, s);
+      if (locked) return;
+      const pubBtn = document.getElementById("btnPublish");
+      const saveBtn = document.getElementById("btnSaveReview");
+      pubBtn.disabled = !g.reviewed;
+      const markDirty = () => { pubBtn.disabled = true; };
+      document.getElementById("reviewComment").oninput = markDirty;
       const save = async () => {
+        if (saveBtn.disabled) return;
+        const invalid = panel.querySelector("[data-idx]:invalid");
+        if (invalid) { invalid.reportValidity(); return; }
+        saveBtn.disabled = true;
         const newItems = items.map((it, i) => {
           const inp = panel.querySelector('[data-idx="' + i + '"]');
           return { ...it, score: Number(inp.value) || 0 };
@@ -837,6 +1024,7 @@
               total_score: Number(document.getElementById("reviewTotal").value),
             },
           });
+          pubBtn.disabled = false;
           const diffBox = document.getElementById("reviewDiff");
           diffBox.innerHTML = r.diff.length
             ? `<div class="diff-list"><div class="tiny">修改留痕（${r.diff.length}）</div>${
@@ -844,15 +1032,15 @@
             : '<p class="tiny" style="margin-top:10px">本次复核未修改 AI 结果</p>';
           toast("已保存复核结果（学生暂不可见，需发布）");
         } catch (e) { toast(e.message); }
+        finally { saveBtn.disabled = false; }
       };
-
-      if (locked) return;
 
       const totalEl = document.getElementById("reviewTotal");
       const recalc = () => {
         let sum = 0;
         panel.querySelectorAll("[data-idx]").forEach((inp) => sum += Number(inp.value) || 0);
-        totalEl.value = Math.round(sum * 10) / 10;
+        markDirty();
+        totalEl.value = Math.round(sum * 100) / 100;
         totalEl.classList.toggle("modified", String(totalEl.value) !== String(totalEl.dataset.ai));
       };
       panel.querySelectorAll("[data-idx]").forEach((inp) => {
@@ -860,21 +1048,10 @@
           inp.classList.toggle("modified", String(inp.value) !== String(inp.dataset.ai));
           recalc();
         });
-        inp.addEventListener("change", () => {
-          const max = Number(inp.max);
-          const v = Number(inp.value);
-          if (!Number.isFinite(v) || v < 0) inp.value = 0;
-          else if (Number.isFinite(max) && v > max) { inp.value = max; toast("得分不能超过满分 " + max); }
-          inp.classList.toggle("modified", String(inp.value) !== String(inp.dataset.ai));
-          recalc();
-        });
       });
 
-      const saveBtn = document.getElementById("btnSaveReview");
-      if (saveBtn) saveBtn.onclick = save;
-
-      const pubBtn = document.getElementById("btnPublish");
-      if (pubBtn) pubBtn.onclick = async () => {
+      saveBtn.onclick = save;
+      pubBtn.onclick = async () => {
         try {
           await api("/api/grading/" + gradingId + "/publish", { method: "POST" });
           toast("成绩已发布");
@@ -1006,9 +1183,13 @@
       resetChat();
       await refreshKbStatus();
       await loadConversations();
-      switchView("chat");
+      state.currentAssignment = null;
+      document.getElementById("assignmentDetail").textContent = "请选择作业。";
+      document.getElementById("reviewPanel").textContent = "请选择作业。";
+      switchView(document.querySelector(".tab.active")?.dataset.view || defaultView());
     };
-    document.getElementById("btnNewConv").onclick = () => { resetChat(); closeDrawer(); };
+    document.getElementById("btnNewConv").onclick = () => { switchView("chat"); resetChat(); };
+    document.getElementById("classSelect").onchange = (e) => loadClassReport(e.target.value);
 
     document.getElementById("chatEmpty").addEventListener("click", (e) => {
       const s = e.target.closest(".suggest");
@@ -1019,6 +1200,17 @@
       input.focus();
     });
 
+    document.getElementById("btnGuardian").onclick = async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const result = await api("/api/auth/guardian-confirm", { method: "POST" });
+        state.user.guardian_confirmed = result.guardian_confirmed;
+        updateChatAccess();
+        document.getElementById("questionInput").focus();
+      } catch (error) { toast(error.message); }
+      finally { btn.disabled = false; }
+    };
     document.getElementById("chatForm").onsubmit = sendQuestion;
     const qInput = document.getElementById("questionInput");
     qInput.addEventListener("input", () => {

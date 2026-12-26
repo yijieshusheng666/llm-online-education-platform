@@ -21,7 +21,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 # 必须在导入 app 包之前设置，config 在导入时即读取环境变量
-_TMP_DIR = Path(tempfile.mkdtemp(prefix="edu-test-"))
+_TEST_DIR = tempfile.TemporaryDirectory(prefix="edu-test-")
+_TMP_DIR = Path(_TEST_DIR.name)
 os.environ["EDU_VAR_DIR"] = str(_TMP_DIR)
 os.environ["EDU_DB_PATH"] = str(_TMP_DIR / "edu_test.db")
 
@@ -92,3 +93,5 @@ def add_attempt(seed_user):
         )
 
     return _make
+os.environ["EDU_LLM_PROVIDER"] = "offline"
+os.environ["EDU_LLM_FALLBACK_PROVIDER"] = "offline"

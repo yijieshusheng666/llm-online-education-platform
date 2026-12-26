@@ -4,14 +4,12 @@
 """
 from __future__ import annotations
 
-import json
 import traceback
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 
 from . import config, db
 from .api_util import E_FORBIDDEN, E_INTERNAL, E_INVALID, E_NOT_FOUND, E_UNAUTHORIZED

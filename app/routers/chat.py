@@ -10,13 +10,13 @@ import json
 from fastapi import Depends, APIRouter, Form, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .. import db
-from ..api_util import bad, forbidden, not_found, ok
+from .. import config, db
+from ..api_util import json_object, bad, forbidden, not_found, ok
 from ..roles import Role
 from ..security import audit, current_user, Principal
 from ..util import now_iso
-from ..services import moderation, qa
-from ..services.scope import course_of
+from ..services import qa
+from ..services.scope import assignment_of, course_of
 
 router = APIRouter()
 
@@ -31,6 +31,7 @@ async def chat_stream(
     course_id: int = Form(...),
     question: str = Form(...),
     conversation_id: int | None = Form(None),
+    assignment_id: int | None = Form(None),
     user: Principal = Depends(current_user),
 ):
     """发起答疑，SSE 流式返回（表 6-2）。权限：学生/教师。"""
@@ -39,12 +40,17 @@ async def chat_stream(
 
     course = course_of(user, course_id)
 
-    # 考试类作业关闭 AI 作答入口：由 assignment 的查询接口控制，此处校验考试锁定
+    if assignment_id is not None:
+        assignment = assignment_of(user, assignment_id)
+        if assignment["course_id"] != course_id:
+            raise bad("作业与所选课程不一致")
+        if user.is_student and (assignment["ai_locked"] or assignment["type"] == "EXAM"):
+            raise forbidden("考试类作业仅允许检索课程材料")
     q = (question or "").strip()
     if not q:
         raise bad("问题不能为空")
-    if len(q) > 1000:
-        raise bad("问题过长，请精简后再提问（上限 1000 字）")
+    if len(q) > config.MAX_QUESTION_CHARS:
+        raise bad(f"问题过长，请精简后再提问（上限 {config.MAX_QUESTION_CHARS} 字）")
 
     students_confirmed = True
     if user.role is Role.STUDENT:
@@ -69,22 +75,14 @@ async def chat_stream(
             status_code=200,
         )
 
-    conv_id = None
-    if conversation_id:
+    try:
         conv_id = qa.ensure_conversation(user.user_id, course_id, conversation_id, q)
-    else:
-        conv_id = qa.ensure_conversation(user.user_id, course_id, None, q)
-
-    # 用户消息先落库，保证审计可回溯
-    db.execute(
-        "INSERT INTO message (conversation_id, role, content, created_at, intent)"
-        " VALUES (?,?,?,?,?)",
-        (conv_id, "user", q, now_iso(), qa.detect_intent(q)),
-    )
+    except PermissionError as exc:
+        raise forbidden(str(exc))
 
     gen = qa.stream_answer(user, course_id, q, conv_id)
 
-    async def event_source():
+    def event_source():
         yield sse_pack("meta", {"conversation_id": conv_id, "course_id": course_id})
         for event, data in gen:
             yield sse_pack(event, data)
@@ -135,7 +133,8 @@ def get_conversation(conversation_id: int, user: Principal = Depends(current_use
         raise forbidden("无权查看他人会话记录（该次访问已记入审计日志）")
 
     rows = db.query(
-        "SELECT * FROM message WHERE conversation_id=? ORDER BY id", (conversation_id,))
+        f"SELECT * FROM message WHERE conversation_id=? AND (({qa.VISIBLE_MESSAGE})"
+        " OR (unverified=1 AND answer_mode='pending_review')) ORDER BY id", (conversation_id,))
     msgs = []
     for m in rows:
         cites = db.query(
@@ -146,7 +145,7 @@ def get_conversation(conversation_id: int, user: Principal = Depends(current_use
         msgs.append({
             "id": m["id"],
             "role": m["role"],
-            "content": m["content"],
+            "content": qa.PENDING_NOTICE if m["unverified"] else m["content"],
             "intent": m["intent"],
             "answer_mode": m["answer_mode"],
             "refused": bool(m["refused"]),
@@ -187,15 +186,16 @@ def delete_conversation(conversation_id: int, user: Principal = Depends(current_
 @router.post("/api/chat/{msgId}/feedback")
 async def chat_feedback(msgId: int, request: Request, user: Principal = Depends(current_user)):
     """回答反馈（表 6-2、FR-04-05）。权限：会话本人。"""
-    payload = await request.json()
+    payload = await json_object(request)
     rating = str(payload.get("rating", "")).strip()
     reason = str(payload.get("reason", "")).strip() or None
     if rating not in ("UP", "DOWN"):
         raise bad("rating 必须是 UP 或 DOWN")
     msg = db.query_one(
         "SELECT m.*, c.user_id AS owner_id, c.course_id FROM message m"
-        " JOIN conversation c ON c.id=m.conversation_id WHERE m.id=?",
-        (msgId,),
+        " JOIN conversation c ON c.id=m.conversation_id WHERE m.id=? AND c.deleted_at IS NULL"
+        f" AND m.id IN (SELECT id FROM message WHERE id=? AND {qa.VISIBLE_MESSAGE})",
+        (msgId, msgId),
     )
     if not msg:
         raise not_found("消息不存在")

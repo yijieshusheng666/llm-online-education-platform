@@ -149,35 +149,25 @@ class Principal:
 
 
 def load_principal(user_id: int, role_name: str, org_id: int) -> Principal:
-    row = db.query_one("SELECT account FROM app_user WHERE id=? AND status='ACTIVE'", (user_id,))
+    row = db.query_one("SELECT account, org_id, role_mask FROM app_user WHERE id=? AND status='ACTIVE'", (user_id,))
     if not row:
         raise HTTPException(status_code=401, detail="账号不可用")
     role = ROLE_BY_NAME.get(role_name)
-    if role is None:
+    if role is None or row['org_id'] != org_id or not row['role_mask'] & (1 << list(Role).index(role)):
         raise HTTPException(status_code=401, detail="角色无效")
     class_ids: tuple[int, ...] = ()
     course_ids: tuple[int, ...] = ()
     if role in (Role.STUDENT, Role.TEACHER, Role.ASSISTANT):
         rows = db.query(
-            "SELECT class_id FROM class_member WHERE user_id=? AND role_in_class=?",
-            (user_id, "STUDENT" if role is Role.STUDENT else role.name),
+            "SELECT cm.class_id, c.id AS course_id FROM class_member cm"
+            " JOIN class_group cg ON cg.id=cm.class_id AND cg.org_id=?"
+            " LEFT JOIN class_course cc ON cc.class_id=cm.class_id"
+            " LEFT JOIN course c ON c.id=cc.course_id AND c.org_id=cg.org_id"
+            " WHERE cm.user_id=? AND cm.role_in_class=? ORDER BY cm.class_id, c.id",
+            (org_id, user_id, role.name),
         )
-        class_ids = tuple(r["class_id"] for r in rows)
-        if role is Role.STUDENT:
-            crs = db.query(
-                "SELECT DISTINCT cc.course_id FROM class_course cc "
-                "JOIN class_member cm ON cm.class_id=cc.class_id "
-                "WHERE cm.user_id=? AND cm.role_in_class='STUDENT'",
-                (user_id,),
-            )
-        else:
-            crs = db.query(
-                "SELECT DISTINCT cc.course_id FROM class_course cc "
-                "JOIN class_group cg ON cg.id=cc.class_id "
-                "WHERE cg.teacher_id=?",
-                (user_id,),
-            )
-        course_ids = tuple(r["course_id"] for r in crs)
+        class_ids = tuple(dict.fromkeys(r["class_id"] for r in rows))
+        course_ids = tuple(dict.fromkeys(r["course_id"] for r in rows if r["course_id"] is not None))
     return Principal(user_id=user_id, role=role, org_id=org_id,
                      account=row["account"], class_ids=class_ids, course_ids=course_ids)
 

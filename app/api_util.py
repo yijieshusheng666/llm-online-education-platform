@@ -7,8 +7,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+
+
+async def json_object(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeError):
+        raise bad("请求体不是有效的 JSON")
+    if not isinstance(payload, dict):
+        raise bad("请求体必须是 JSON 对象")
+    return payload
 
 
 def ok(data: Any = None, message: str = "ok") -> JSONResponse:

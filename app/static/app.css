@@ -125,6 +125,7 @@ a{color:var(--brand)}
 
 .side-section{display:flex;flex-direction:column;gap:6px;padding:0 2px;margin-top:14px}
 .side-section.grow{flex:1;min-height:0}
+#conversationSection[hidden] + .userbox{margin-top:auto}
 .side-label{
   font-size:11.5px;color:var(--muted);padding:0 8px;
   display:flex;align-items:center;justify-content:space-between;gap:6px;letter-spacing:.02em;
@@ -407,6 +408,11 @@ button:focus-visible,.tab:focus-visible,.item:focus-visible,.seg:focus-visible{
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
 .card-head h3{margin:0}
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+#classFilter{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+#classSelect{width:auto;max-width:100%;min-width:160px}
+#snapshotDate{margin-left:auto}
+#analyticsBody{min-width:0}
+#analyticsBody .grid2 .card{min-width:0}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:14px}
 .kpi{
   border:1px solid var(--line);border-radius:var(--radius-lg);background:#fff;padding:14px 16px;
@@ -462,7 +468,17 @@ td.score{white-space:nowrap}
 
 ol.qlist{margin:0;padding-left:20px}
 ol.qlist li{margin-bottom:12px;line-height:1.7}
-.q-stem{font-size:14px;color:var(--text)}
+.q-stem{font-size:14px;color:var(--text);overflow-wrap:anywhere}
+.q-options{display:grid;gap:4px;margin-top:8px}
+.q-options label{display:flex;align-items:baseline;gap:8px;padding:5px 8px;border-radius:8px;cursor:pointer;overflow-wrap:anywhere}
+.q-options label:has(:checked){background:var(--brand-soft);color:var(--brand)}
+.q-options input{accent-color:var(--brand)}
+.sub-file{display:block;margin-top:12px;border:1px dashed var(--brand-line);border-radius:10px;padding:12px}
+.sub-file input{display:block;margin-top:6px;width:100%}
+.sub-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.sub-actions .tiny{margin-right:auto}
+#guardianNotice{margin:0 auto 12px}
+#guardianNotice .hint{margin-bottom:14px}
 .q-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:3px}
 
 pre{

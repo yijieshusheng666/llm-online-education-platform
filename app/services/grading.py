@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
 
-from .. import config, db
+from .. import db
 from ..util import jdumps, jloads, now_iso, parse_iso
-from . import prompts
+from . import analytics, prompts
 from .llm import gateway
 from .llm.base import ChatMessage, LLMRequest
 
@@ -35,6 +36,16 @@ class RubricError(Exception):
     pass
 
 
+def _finite(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("分值不是数字")
+    if isinstance(value, bool) or not math.isfinite(number):
+        raise ValueError("分值必须是有限数字")
+    return number
+
+
 def normalize_rubric(raw: Any) -> list[dict]:
     """校验评分标准：条目形式，每条含维度、分值、得分要点、常见扣分情形。"""
     if not isinstance(raw, list) or not raw:
@@ -43,16 +54,16 @@ def normalize_rubric(raw: Any) -> list[dict]:
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
             raise RubricError(f"第 {i + 1} 条评分标准格式不正确")
-        dim = str(item.get("dimension", "")).strip()
+        dim = str(item.get("dimension") or "").strip()
         if not dim:
             raise RubricError(f"第 {i + 1} 条缺少维度")
         try:
-            score = float(item.get("score"))
+            score = _finite(item.get("score"))
         except (TypeError, ValueError):
             raise RubricError(f"第 {i + 1} 条分值不是数字")
         if score <= 0:
             raise RubricError(f"第 {i + 1} 条分值必须大于零")
-        points = str(item.get("points", "")).strip()
+        points = str(item.get("points") or "").strip()
         if not points:
             raise RubricError(f"第 {i + 1} 条缺少得分要点")
         out.append({
@@ -62,6 +73,23 @@ def normalize_rubric(raw: Any) -> list[dict]:
             "deduction": str(item.get("deduction", "")).strip(),
         })
     return out
+
+
+def subjective_rubric(rubric: list[dict], remaining: float) -> list[dict]:
+    """按原维度权重分配主观题分数，最后一项吸收舍入差额。"""
+    if remaining <= 0:
+        return []
+    original = sum(r["score"] for r in rubric)
+    if original == remaining:
+        return rubric
+    result = []
+    budget = remaining
+    for i, r in enumerate(rubric):
+        amount = round(r["score"] / original * remaining, 2)
+        score = budget if i == len(rubric) - 1 else min(budget, amount)
+        result.append({**r, "score": score})
+        budget = round(budget - score, 2)
+    return result
 
 
 # ---------------- 客观题判分 ----------------
@@ -102,6 +130,8 @@ class GradeOutcome:
 
 def _validate_grade(payload: dict, rubric: list[dict], total_score: float) -> tuple[bool, str]:
     """结构校验：分项和为总分、不越界、不缺项。任一不满足即整体丢弃。"""
+    if not isinstance(payload, dict):
+        return False, "输出必须是 JSON 对象"
     items = payload.get("items")
     if not isinstance(items, list) or len(items) != len(rubric):
         return False, "分项数量与评分标准不一致"
@@ -110,7 +140,7 @@ def _validate_grade(payload: dict, rubric: list[dict], total_score: float) -> tu
         if not isinstance(item, dict):
             return False, f"第 {idx + 1} 项不是对象"
         try:
-            score = float(item.get("score"))
+            score = _finite(item.get("score"))
         except (TypeError, ValueError):
             return False, f"第 {idx + 1} 项得分不是数字"
         max_score = float(rubric[idx].get("score", 0))
@@ -118,18 +148,19 @@ def _validate_grade(payload: dict, rubric: list[dict], total_score: float) -> tu
             return False, f"第 {idx + 1} 项得分为负"
         if score > max_score + 1e-9:
             return False, f"第 {idx + 1} 项得分超出分值上限"
+        item["score"] = score
         item["max_score"] = max_score
         item["dimension"] = rubric[idx]["dimension"]
         item["index"] = idx
         acc += score
     acc = round(acc, 2)
     try:
-        stated = float(payload.get("total_score"))
+        stated = _finite(payload.get("total_score"))
     except (TypeError, ValueError):
         return False, "总分不是数字"
     if abs(acc - stated) > 0.051:
         return False, f"分项之和 {acc} 与总分 {stated} 不一致"
-    if stated > float(total_score) + 1e-9:
+    if stated < 0 or max(stated, acc) > float(total_score) + 1e-9:
         return False, "总分超出作业满分"
     return True, ""
 
@@ -147,8 +178,8 @@ def precheck(submission_id: int, operator_id: int | None = None) -> GradeOutcome
         raise ValueError("仅已提交的作业可预批改")
 
     existing = db.query_one("SELECT * FROM grading_result WHERE submission_id=?", (submission_id,))
-    if existing and existing["published"]:
-        raise ValueError("成绩已发布，不能再预批改")
+    if existing and (existing["published"] or existing["reviewed_at"]):
+        raise ValueError("成绩已复核，不能再预批改")
 
     rubric = normalize_rubric(jloads(sub["rubric_json"], []))
 
@@ -185,7 +216,9 @@ def precheck(submission_id: int, operator_id: int | None = None) -> GradeOutcome
     answer_text = _submission_text(sub)
 
     # 无主观部分（纯客观题）：直接合成结果
-    if not rubric or subjective_max <= 0:
+    if obj_max > float(sub["asg_total"]) + 1e-9:
+        raise ValueError("客观题满分之和超过作业满分，请核对题目配置")
+    if subjective_max <= 0 and not sub["file_path"]:
         total = round(obj_total, 2)
         return GradeOutcome(
             ok=True, total_score=total, items=obj_items,
@@ -195,11 +228,27 @@ def precheck(submission_id: int, operator_id: int | None = None) -> GradeOutcome
             model="rule-objective",
         )
 
+    # 混合题型只向模型分配主观部分，保持评分维度原有权重。
+    rubric = subjective_rubric(rubric, subjective_max)
+
+    def manual(reason, raw="", model=""):
+        items = obj_items + [
+            {"index": len(obj_items) + i, "dimension": r["dimension"],
+             "score": None, "max_score": r["score"], "reason": "待人工评分"}
+            for i, r in enumerate(rubric)
+        ]
+        return GradeOutcome(ok=False, items=items, reason=reason, raw=raw, model=model)
+
+    if sub["file_path"]:
+        for item in obj_items:
+            item.update(score=None, correct=None, reason="请核对附件")
+        return manual("作答包含附件，请下载文件后人工评分")
+
     built = prompts.build_grade_prompt(
         stem=sub["title"],
         answer=answer_text,
         rubric=rubric,
-        total_score=float(sub["asg_total"]),
+        total_score=subjective_max,
     )
     req = LLMRequest(
         messages=[ChatMessage("system", built.system), ChatMessage("user", built.user)],
@@ -211,23 +260,25 @@ def precheck(submission_id: int, operator_id: int | None = None) -> GradeOutcome
     res = gateway().complete(req, user_id=operator_id, course_id=sub["course_id"],
                              prompt_version=built.version)
     if res.error_code or not res.text:
-        return GradeOutcome(ok=False, reason=f"模型调用失败：{res.error_code}",
-                            raw=res.text, model=res.model)
+        return manual(f"模型调用失败：{res.error_code}", res.text or "", res.model)
 
     text = res.text.strip()
     text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
     try:
         payload = json.loads(text)
     except json.JSONDecodeError:
-        return GradeOutcome(ok=False, reason="输出无法解析为结构化 JSON", raw=res.text,
-                            model=res.model)
+        return manual("输出无法解析为结构化 JSON", res.text, res.model)
 
     ok, why = _validate_grade(payload, rubric, subjective_max)
     if not ok:
-        return GradeOutcome(ok=False, reason=why, raw=res.text, model=res.model)
+        return manual(why, res.text, res.model)
 
-    items = obj_items + [dict(i) for i in payload["items"]]
-    total = round(obj_total + float(payload["total_score"]), 2)
+    items = obj_items + [
+        {"index": len(obj_items) + i, "dimension": item["dimension"], "score": item["score"],
+         "max_score": item["max_score"], "reason": str(item.get("reason", ""))}
+        for i, item in enumerate(payload["items"])
+    ]
+    total = round(sum(item["score"] for item in items), 2)
     return GradeOutcome(
         ok=True,
         total_score=total,
@@ -247,18 +298,21 @@ def _submission_text(sub) -> str:
             parts = []
             if obj.get("text"):
                 parts.append(str(obj["text"]))
-            if obj.get("objective"):
-                parts.append("客观题作答：" + json.dumps(obj["objective"], ensure_ascii=False))
-            return "\n".join(parts) or content
+            return "\n".join(parts) if "objective" in obj or "text" in obj else content
     return content
 
 
+@db.transaction()
 def save_precheck_result(submission_id: int, outcome: GradeOutcome,
-                         operator_id: int | None = None) -> dict:
-    existing = db.query_one("SELECT id, published FROM grading_result WHERE submission_id=?",
-                            (submission_id,))
-    if existing and existing["published"]:
-        raise ValueError("成绩已发布，不能再修改预批改结果")
+                         operator_id: int | None = None, *, original=None) -> dict:
+    current = db.query_one("SELECT * FROM submission WHERE id=?", (submission_id,))
+    if not current or current["status"] not in ("SUBMITTED", "LATE"):
+        raise ValueError("提交状态已改变，请刷新后重试")
+    if original is not None and dict(current) != dict(original):
+        raise ValueError("学生已重新提交，请重新预批改")
+    existing = db.query_one("SELECT * FROM grading_result WHERE submission_id=?", (submission_id,))
+    if existing and (existing["published"] or existing["reviewed_at"]):
+        raise ValueError("成绩已复核，不能再修改预批改结果")
 
     status = "READY" if outcome.ok else "FALLBACK"
     values = (
@@ -291,14 +345,12 @@ def save_precheck_result(submission_id: int, outcome: GradeOutcome,
     if outcome.ok:
         db.execute_rowcount("UPDATE submission SET status='PRECHECKED' WHERE id=?",
                             (submission_id,))
-    else:
-        db.execute_rowcount("UPDATE submission SET status='SUBMITTED' WHERE id=?",
-                            (submission_id,))
     return {"grading_id": gid, "status": status,
             "total_score": outcome.total_score if outcome.ok else None,
             "reason": outcome.reason}
 
 
+@db.transaction()
 def review(grading_id: int, reviewer_id: int, items: list[dict] | None,
            comment: str | None, total_score: float | None) -> dict:
     """教师复核：逐条接受/修改，记录修改前后差异。"""
@@ -314,24 +366,23 @@ def review(grading_id: int, reviewer_id: int, items: list[dict] | None,
         raise ValueError("成绩已发布，如需改动请走成绩申诉流程")
 
     before = jloads(g["item_scores_json"], []) or []
-    after = items if items is not None else before
-
-    # 校验：每条得分不越界，且总和与总分一致
-    for i, item in enumerate(after):
-        src = before[i] if i < len(before) else {}
-        max_score = float(src.get("max_score", item.get("max_score", 0)) or 0)
-        try:
-            sc = float(item.get("score", 0))
-        except (TypeError, ValueError):
-            raise ValueError(f"第 {i + 1} 条得分不是数字")
+    requested = before if items is None else items
+    if not before or not isinstance(requested, list) or len(requested) != len(before):
+        raise ValueError("复核分项数量与评分标准不一致")
+    if comment is not None and not isinstance(comment, str):
+        raise ValueError("评语必须是文本")
+    after = []
+    for i, (src, item) in enumerate(zip(before, requested)):
+        if not isinstance(item, dict) or item.get("score") is None:
+            raise ValueError(f"请填写第 {i + 1} 项得分")
+        max_score = _finite(src["max_score"])
+        sc = _finite(item["score"])
         if sc < 0 or sc > max_score + 1e-9:
             raise ValueError(f"第 {i + 1} 条得分超出 0~{max_score} 范围")
-        item["score"] = sc
-        item["max_score"] = max_score
-        item["index"] = i
+        after.append({**src, "index": i, "score": sc, "reason": str(item.get("reason", src.get("reason", "")))})
 
-    computed = round(sum(float(i.get("score", 0)) for i in after), 2)
-    if total_score is not None and abs(float(total_score) - computed) > 0.051:
+    computed = round(sum(i["score"] for i in after), 2)
+    if total_score is not None and abs(_finite(total_score) - computed) > 0.051:
         raise ValueError("总分与分项之和不一致")
     if computed > float(g["asg_total"]) + 1e-9:
         raise ValueError("总分超出作业满分")
@@ -363,6 +414,7 @@ def _diff_items(before: list[dict], after: list[dict]) -> list[dict]:
     return diffs
 
 
+@db.transaction()
 def publish(grading_id: int, operator_id: int) -> dict:
     g = db.query_one("SELECT * FROM grading_result WHERE id=?", (grading_id,))
     if not g:
@@ -378,55 +430,82 @@ def publish(grading_id: int, operator_id: int) -> dict:
     )
     db.execute_rowcount("UPDATE submission SET status='PUBLISHED' WHERE id=?",
                         (g["submission_id"],))
+    # 仅在首次发布时写入学情与错题本，避免重交重复计分和提前透露考试结果。
+    sub = db.query_one("SELECT * FROM submission WHERE id=?", (g["submission_id"],))
+    answers = jloads(sub["content"], {})
+    answers = answers.get("objective", answers) if isinstance(answers, dict) else {}
+    marks = {i["question_id"]: i for i in jloads(g["item_scores_json"], []) if "question_id" in i}
+    courses = set()
+    for q in db.query("SELECT * FROM question WHERE assignment_id=?", (sub["assignment_id"],)):
+        if q["qtype"] not in ("SINGLE", "MULTI", "JUDGE", "FILL"):
+            continue
+        if db.query_one("SELECT 1 FROM attempt WHERE submission_id=? AND question_id=?", (sub["id"], q["id"])):
+            continue
+        raw = answers.get(str(q["id"])) if isinstance(answers, dict) else None
+        raw = str(raw) if raw is not None else None
+        mark = marks.get(q["id"])
+        if not mark:
+            continue
+        score = float(mark["score"])
+        correct = score >= float(q["score"]) if q["score"] else judge_objective(q["qtype"], raw, q["answer"])
+        analytics.record_attempt(sub["user_id"], q["id"], raw, correct, score,
+                                 source="ASSIGNMENT", submission_id=sub["id"])
+        courses.add(q["course_id"])
+    for course_id in courses:
+        analytics.refresh_mastery(sub["user_id"], course_id)
     return {"grading_id": grading_id, "published": True, "total_score": g["total_score"]}
 
 
 # ---------------- 提交 ----------------
 
+@db.transaction()
 def submit(assignment_id: int, user_id: int, content: str | None,
-           file_path: str | None, idem_key: str | None) -> dict:
+           file_path: str | None, idem_key: str | None, is_draft: bool | None = None) -> dict:
+    from ..api_util import bad, conflict
+
     asg = db.query_one("SELECT * FROM assignment WHERE id=?", (assignment_id,))
     if not asg:
-        raise ValueError("作业不存在")
-    if asg["type"] == TYPE_EXAM and asg["ai_locked"] and content and "AI" in (content or ""):
-        pass  # 占位：考试类禁止走下文的 AI 作答接口，见 chat 路由
-
-    now = now_iso()
-    late = 0
-    if asg["due_at"]:
-        due = parse_iso(asg["due_at"])
-        cur = parse_iso(now)
-        if due and cur and cur > due:
-            if not asg["allow_late"]:
-                raise ValueError("已过截止时间且该作业不允许补交")
-            late = 1
-
+        raise bad("作业不存在")
     existing = db.query_one("SELECT * FROM submission WHERE assignment_id=? AND user_id=?",
                             (assignment_id, user_id))
-    if existing:
-        if existing["status"] == "PUBLISHED":
-            raise ValueError("成绩已发布，不能再修改提交")
     if existing and idem_key and existing["idempotency_key"] == idem_key:
-        return {"submission_id": existing["id"], "idempotent": True,
-                "status": existing["status"]}
+        return {"submission_id": existing["id"], "idempotent": True, "status": existing["status"]}
+    if existing and existing["status"] == "PUBLISHED":
+        raise conflict("成绩已发布，不能再修改提交")
 
-    is_draft = 1 if content is None else 0
+    if is_draft is None:
+        is_draft = content is None and file_path is None
+    if existing and not existing["is_draft"] and is_draft:
+        raise conflict("已正式提交的作业不能改回草稿")
+    if file_path and asg["submit_mode"] not in ("FILE", "BOTH"):
+        raise bad("该作业不支持附件")
+    if not file_path and existing:
+        file_path = existing["file_path"]
+    if not is_draft and not file_path:
+        if asg["submit_mode"] == "FILE":
+            raise bad("该作业必须上传文件")
+        if not content or not content.strip():
+            raise bad("作答内容不能为空")
+
+    now = now_iso()
+    due = parse_iso(asg["due_at"])
+    late = bool(not is_draft and due and parse_iso(now) > due)
+    if late and not asg["allow_late"]:
+        raise bad("已过截止时间且该作业不允许补交")
     status = "DRAFT" if is_draft else ("LATE" if late else "SUBMITTED")
-
+    values = (content, file_path, None if is_draft else now, status, idem_key, is_draft, late)
     if existing:
-        db.execute_rowcount(
-            "UPDATE submission SET content=?, file_path=COALESCE(?,file_path), submitted_at=?,"
-            " status=?, idempotency_key=?, is_draft=?, late=? WHERE id=?",
-            (content, file_path, None if is_draft else now, status, idem_key, is_draft, late,
-             existing["id"]),
-        )
         sid = existing["id"]
+        # 删除旧版本未发布的结果，旧复核页面不能再操作新作答。
+        db.execute_rowcount("DELETE FROM grading_result WHERE submission_id=? AND published=0", (sid,))
+        db.execute_rowcount(
+            "UPDATE submission SET content=?, file_path=?, submitted_at=?, status=?,"
+            " idempotency_key=?, is_draft=?, late=? WHERE id=?", (*values, sid))
     else:
         sid = db.execute(
             "INSERT INTO submission (assignment_id, user_id, content, file_path, submitted_at,"
             " status, idempotency_key, is_draft, late) VALUES (?,?,?,?,?,?,?,?,?)",
-            (assignment_id, user_id, content, file_path, None if is_draft else now,
-             status, idem_key, is_draft, late),
-        )
-    return {"submission_id": sid, "status": status, "late": bool(late),
-            "idempotent": False}
+            (assignment_id, user_id, *values))
+    return {"submission_id": sid, "status": status, "late": late,
+            "received_at": now, "idempotent": False,
+            "message": "草稿已保存" if is_draft else "提交成功，已进入批改流程"}

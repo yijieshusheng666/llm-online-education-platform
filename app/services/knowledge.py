@@ -83,7 +83,15 @@ def _index_path(course_id: int, version: int) -> Path:
 
 
 def build_index(course_id: int) -> dict:
-    """为课程构建索引：切分→向量化→写索引文件→自检。"""
+    """只有新索引自检通过后，才一起提交新片段并切换版本。"""
+    with db.transaction():
+        result = _build_index(course_id)
+    _CACHE.pop(course_id, None)
+    _expire_old_indexes(course_id)
+    return result
+
+
+def _build_index(course_id: int) -> dict:
     course = db.query_one("SELECT * FROM course WHERE id=?", (course_id,))
     if not course:
         raise IndexError_("课程不存在")
@@ -162,22 +170,19 @@ def build_index(course_id: int) -> dict:
         (course_id, resource_version, index_version, str(path), now_iso(),
          "BUILDING", total, None),
     )
-    _CACHE.pop(course_id, None)
     selfcheck = _selfcheck(course_id, entries)
+    if not selfcheck["passed"]:
+        path.unlink(missing_ok=True)
+        raise IndexError_("索引自检失败，未切换课程索引")
+    db.execute_rowcount("UPDATE kb_index SET status='READY', selfcheck=? WHERE id=?",
+                        (json.dumps(selfcheck, ensure_ascii=False), rec_id))
     db.execute_rowcount(
-        "UPDATE kb_index SET status=?, selfcheck=? WHERE id=?",
-        ("READY" if selfcheck["passed"] else "FAILED",
-         json.dumps(selfcheck, ensure_ascii=False), rec_id),
+        "UPDATE course SET status='KB_READY' WHERE id=? AND status='COURSE_DRAFT'",
+        (course_id,),
     )
-    if selfcheck["passed"]:
-        db.execute_rowcount(
-            "UPDATE course SET status='KB_READY' WHERE id=? AND status='COURSE_DRAFT'",
-            (course_id,),
-        )
-    _expire_old_indexes(course_id)
 
     return {"index_version": index_version, "chunk_count": total,
-            "status": "READY" if selfcheck["passed"] else "FAILED",
+            "status": "READY",
             "selfcheck": selfcheck}
 
 
@@ -281,14 +286,14 @@ _CACHE: dict[int, _Index] = {}
 
 
 def _load_index(course_id: int, force: bool = False) -> _Index | None:
-    if not force and course_id in _CACHE:
-        return _CACHE[course_id]
-
     meta = db.query_one(
-        "SELECT * FROM kb_index WHERE course_id=? AND status IN ('READY','BUILDING')"
-        " ORDER BY index_version DESC LIMIT 1", (course_id,))
+        "SELECT * FROM kb_index WHERE course_id=? AND status=?"
+        " ORDER BY index_version DESC LIMIT 1", (course_id, "BUILDING" if force else "READY"))
     if not meta:
         return None
+    cached = _CACHE.get(course_id)
+    if not force and cached and cached.version == meta["index_version"]:
+        return cached
 
     rows = db.query(
         "SELECT rc.id AS chunk_id, rc.content, rc.page_no, rc.section_path, rc.version,"
@@ -320,7 +325,8 @@ def _load_index(course_id: int, force: bool = False) -> _Index | None:
             df[t] = df.get(t, 0) + 1
 
     idx = _Index(rows=data, postings=postings, df=df, version=meta["index_version"])
-    _CACHE[course_id] = idx
+    if not force:
+        _CACHE[course_id] = idx
     return idx
 
 
@@ -398,17 +404,13 @@ def _diversify(chunks: list[RetrievedChunk], per_page: int) -> list[RetrievedChu
     per_page_count: dict[tuple[int, int], int] = {}
     per_resource: dict[int, int] = {}
     kept: list[RetrievedChunk] = []
-    overflow: list[RetrievedChunk] = []
     for c in chunks:
         key = (c.resource_id, c.page_no)
         if per_page_count.get(key, 0) >= per_page or per_resource.get(c.resource_id, 0) >= 4:
-            overflow.append(c)
             continue
         per_page_count[key] = per_page_count.get(key, 0) + 1
         per_resource[c.resource_id] = per_resource.get(c.resource_id, 0) + 1
         kept.append(c)
-    if len(kept) < config.RETRIEVE_TOP_N:
-        kept.extend(overflow[: config.RETRIEVE_TOP_N - len(kept)])
     return kept
 
 

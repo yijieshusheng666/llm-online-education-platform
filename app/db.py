@@ -11,12 +11,28 @@ from __future__ import annotations
 import sqlite3
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterable, Iterator
 
 from . import config
 
 _init_lock = threading.Lock()
 _initialized = False
+_transaction = ContextVar[sqlite3.Connection | None]("transaction", default=None)
+
+REPORT_DDL = """
+CREATE TABLE IF NOT EXISTS report_snapshot (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type   TEXT    NOT NULL,
+    scope_id     INTEGER NOT NULL,
+    course_id    INTEGER NOT NULL DEFAULT 0,
+    stat_date    TEXT    NOT NULL,
+    content_json TEXT    NOT NULL,
+    generated_at TEXT    NOT NULL,
+    calc_version TEXT,
+    UNIQUE (scope_type, scope_id, course_id, stat_date)
+);
+"""
 
 DDL = """
 PRAGMA journal_mode=WAL;
@@ -242,16 +258,7 @@ CREATE TABLE IF NOT EXISTS mastery (
 );
 
 -- 17 报告快照
-CREATE TABLE IF NOT EXISTS report_snapshot (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope_type   TEXT    NOT NULL,
-    scope_id     INTEGER NOT NULL,
-    stat_date    TEXT    NOT NULL,
-    content_json TEXT    NOT NULL,
-    generated_at TEXT    NOT NULL,
-    calc_version TEXT,
-    UNIQUE (scope_type, scope_id, stat_date)
-);
+""" + REPORT_DDL + """
 
 -- 18 审核记录
 CREATE TABLE IF NOT EXISTS moderation_record (
@@ -432,6 +439,10 @@ def connect() -> sqlite3.Connection:
 
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
+    active = _transaction.get()
+    if active is not None:
+        yield active
+        return
     conn = connect()
     try:
         yield conn
@@ -443,6 +454,22 @@ def db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """在同一同步调用中复用连接，避免读写之间被并发更新打断。"""
+    ready()
+    with db() as conn:
+        if _transaction.get() is not None:
+            yield conn
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        token = _transaction.set(conn)
+        try:
+            yield conn
+        finally:
+            _transaction.reset(token)
+
+
 def init_db(force: bool = False) -> None:
     global _initialized
     with _init_lock:
@@ -452,6 +479,14 @@ def init_db(force: bool = False) -> None:
         conn = connect()
         try:
             conn.executescript(DDL)
+            # 老版本同一天只有一份汇总快照。保留原 ID 和内容，0 表示全部课程。
+            conn.execute("BEGIN IMMEDIATE")
+            if "course_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(report_snapshot)")}:
+                conn.execute("ALTER TABLE report_snapshot RENAME TO report_snapshot_legacy")
+                conn.execute(REPORT_DDL)
+                fields = "id, scope_type, scope_id, stat_date, content_json, generated_at, calc_version"
+                conn.execute(f"INSERT INTO report_snapshot ({fields}) SELECT {fields} FROM report_snapshot_legacy")
+                conn.execute("DROP TABLE report_snapshot_legacy")
             conn.commit()
         finally:
             conn.close()

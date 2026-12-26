@@ -11,7 +11,7 @@ from typing import Iterator
 
 from ... import config, db
 from ...util import now_iso
-from .base import ChatMessage, LLMChunk, LLMRequest, LLMResult, Provider, ProviderError, rough_tokens
+from .base import LLMChunk, LLMRequest, LLMResult, Provider, ProviderError, rough_tokens
 from .offline import OfflineProvider
 
 
@@ -21,7 +21,7 @@ def _build(name: str, model: str) -> Provider | None:
     if name == "offline":
         return OfflineProvider(model or "offline-extractive-v1")
     if name in ("glm", "zhipu", "openai", "deepseek"):
-        p = OpenAICompatProvider(name)
+        p = OpenAICompatProvider(name, model)
         return p if p.available() else None
     return None
 

@@ -10,14 +10,13 @@
 """
 from __future__ import annotations
 
-import json
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Iterator
 
 from .. import config, db
-from ..util import jloads, jdumps, now_iso
+from ..util import now_iso
 from . import moderation, prompts, rate_limit
 from .knowledge import RetrievedChunk, relevant, search
 from .llm import gateway
@@ -68,10 +67,19 @@ class AnswerPlan:
     prompt_version: str = ""
 
 
+PENDING_NOTICE = "本次回答未通过内容校验，已转入人工审核，审核通过后再展示。"
+
+# 同时兼容旧库中仅通过审核记录标识的待审、驳回消息。
+VISIBLE_MESSAGE = """unverified=0 AND NOT EXISTS (
+    SELECT 1 FROM moderation_record mr WHERE mr.target_type='MESSAGE'
+    AND mr.target_id=message.id AND mr.status!='APPROVED'
+)"""
+
+
 def _history_text(conversation_id: int, limit_turns: int) -> tuple[str, str]:
     """返回 (用于提示词的最近对话文本, 压缩摘要)。"""
     rows = db.query(
-        "SELECT role, content FROM message WHERE conversation_id=? AND role IN ('user','assistant')"
+        f"SELECT role, content FROM message WHERE conversation_id=? AND role IN ('user','assistant') AND {VISIBLE_MESSAGE}"
         " ORDER BY id DESC LIMIT ?",
         (conversation_id, limit_turns * 2),
     )
@@ -85,16 +93,11 @@ def _history_text(conversation_id: int, limit_turns: int) -> tuple[str, str]:
 
 def summarize_history(conversation_id: int) -> str:
     """超出窗口的历史消息以摘要形式压缩（需求 3.2.2）。"""
-    total = db.query_one(
-        "SELECT COUNT(*) AS c FROM message WHERE conversation_id=? AND role IN ('user','assistant')",
-        (conversation_id,),
-    )
-    if not total or total["c"] <= config.HISTORY_TURNS * 2:
-        return ""
     rows = db.query(
-        "SELECT content FROM message WHERE conversation_id=? AND role='user'"
-        " ORDER BY id ASC LIMIT ?",
-        (conversation_id, max(0, total["c"] - config.HISTORY_TURNS * 2)),
+        "SELECT content FROM (SELECT id, role, content FROM message"
+        f" WHERE conversation_id=? AND role IN ('user','assistant') AND {VISIBLE_MESSAGE}"
+        " ORDER BY id DESC LIMIT -1 OFFSET ?) WHERE role='user' ORDER BY id",
+        (conversation_id, config.HISTORY_TURNS * 2),
     )
     text = "\n".join(r["content"] for r in rows)
     if not text:
@@ -130,8 +133,8 @@ def ensure_conversation(user_id: int, course_id: int, conversation_id: int | Non
                         title_hint: str) -> int:
     if conversation_id:
         row = db.query_one(
-            "SELECT * FROM conversation WHERE id=? AND user_id=? AND deleted_at IS NULL",
-            (conversation_id, user_id),
+            "SELECT * FROM conversation WHERE id=? AND user_id=? AND course_id=? AND deleted_at IS NULL",
+            (conversation_id, user_id, course_id),
         )
         if not row:
             raise PermissionError("会话不存在或无权访问")
@@ -163,7 +166,7 @@ def _log_citations(message_id: int, chunks: list[RetrievedChunk],
             "INSERT INTO citation (message_id, chunk_id, resource_id, page_no, valid_flag,"
             " marker, excerpt) VALUES (?,?,?,?,?,?,?)",
             (message_id, c.chunk_id, c.resource_id, c.page_no,
-             1 if i in referenced else 0, i, c.content[:120]),
+             1 if i in referenced else 0, i, moderation.redact_pii(c.content)[:120]),
         )
 
 
@@ -202,7 +205,13 @@ def stream_answer(principal, course_id: int, question: str,
         yield "error", {"code": "INPUT_BLOCKED", "message": gate.reason, "tags": gate.tags}
         return
 
+    history, summary = "", ""
     p = plan(course_id, question)
+    if p.mode in ("answer", "guide") and conversation_id:
+        history, _ = _history_text(conversation_id, config.HISTORY_TURNS)
+        summary = summarize_history(conversation_id)
+    # 被拦截的输入不进入后续提示词，当前问题也不重复出现在历史中。
+    _store_message(conversation_id, "user", question, intent=p.intent)
 
     if p.mode == "chitchat":
         text = "我是课程助教，只回答与课程材料相关的问题。你可以在下面输入具体问题，例如某个概念的定义、公式怎么用，或者某道题的思路。"
@@ -246,8 +255,6 @@ def stream_answer(principal, course_id: int, question: str,
         return
 
     # ---- 进入生成 ----
-    history, _ = _history_text(conversation_id or 0, config.HISTORY_TURNS)
-    summary = summarize_history(conversation_id or 0) if conversation_id else ""
     if summary:
         history = f"（更早对话摘要）{summary}\n" + history
 
@@ -262,7 +269,6 @@ def stream_answer(principal, course_id: int, question: str,
 
     valid_markers = set(range(1, len(p.chunks) + 1))
     acc: list[str] = []
-    first_token_at: float | None = None
     timed_out = False
     err: str | None = None
 
@@ -272,20 +278,15 @@ def stream_answer(principal, course_id: int, question: str,
             err = ch.error
             break
         if ch.delta:
-            if first_token_at is None:
-                first_token_at = time.perf_counter()
             acc.append(ch.delta)
-            yield "delta", {"text": ch.delta}
             if time.perf_counter() - t_start > config.STREAM_TIMEOUT_SEC and not ch.done:
                 timed_out = True
                 break
-        if ch.done:
-            break
 
     raw = "".join(acc)
 
     # 模型全部不可用：降级为仅返回检索片段（需求 7.2）
-    if err and not raw:
+    if not raw:
         fail_text = "生成服务暂不可用，以下是本次检索到的课程片段，供你先参考："
         msg_id = _store_message(conversation_id or 0, "assistant", fail_text, model_name="none",
                                 prompt_version=built.version, intent=p.intent,
@@ -295,7 +296,7 @@ def stream_answer(principal, course_id: int, question: str,
             yield "citation", {
                 "marker": i, "chunk_id": c.chunk_id, "resource_id": c.resource_id,
                 "resource_title": c.resource_title, "page_no": c.page_no,
-                "section_path": c.section_path, "excerpt": c.content[:400],
+                "section_path": c.section_path, "excerpt": moderation.redact_pii(c.content)[:400],
             }
         yield "error", {"code": "GENERATION_UNAVAILABLE",
                         "message": "生成服务暂不可用，已返回检索片段。", "degraded": True,
@@ -303,7 +304,9 @@ def stream_answer(principal, course_id: int, question: str,
         return
 
     # 超时截断并标注不完整（表 4-2）
-    if timed_out:
+    if err:
+        raw += "\n\n（生成中断，以上内容不完整，可重试。）"
+    elif timed_out:
         raw += "\n\n（生成超时，以上内容不完整，可重试。）"
 
     cleaned, info = moderation.check_output(raw, valid_markers)
@@ -312,18 +315,13 @@ def stream_answer(principal, course_id: int, question: str,
     # 输出层命中高风险 → 进入人工审核队列，内容对用户不可见
     need_review = bool(info["unsafe"]) or len(info["invalid_citations"]) >= 3
     if need_review:
-        secret_id = _store_message(conversation_id or 0, "assistant", raw, model_name=None,
-                                   prompt_version=built.version, intent=p.intent,
-                                   answer_mode=p.mode)
-        moderation.record_output_review(secret_id, "输出未通过安全/引用校验", raw[:300])
-        visible = (
-            "本次回答未通过内容校验，已转入人工审核，审核通过后再展示。\n\n"
-            "你可以换个问法，或转人工由教师解答。"
-        )
-        msg_id = _store_message(conversation_id or 0, "assistant", visible, model_name="guard",
-                                prompt_version=built.version, intent=p.intent,
-                                answer_mode="pending_review", refused=1)
-        yield "delta", {"text": visible}
+        redacted = moderation.redact_pii(raw)
+        with db.transaction():
+            msg_id = _store_message(conversation_id, "assistant", redacted, model_name=None,
+                                    prompt_version=built.version, intent=p.intent,
+                                    answer_mode="pending_review", unverified=1)
+            moderation.record_output_review(msg_id, "输出未通过安全/引用校验", redacted[:300])
+        yield "delta", {"text": PENDING_NOTICE}
         yield "done", {"message_id": msg_id, "mode": "pending_review", "citations": [],
                        "label": "由 AI 生成，请核对引用"}
         return
@@ -332,13 +330,18 @@ def stream_answer(principal, course_id: int, question: str,
     if info["invalid_citations"]:
         cleaned += "\n\n（部分引用编号无效，已剔除。）"
 
+    # 隐私信息和引用可能跨越多个模型分片，整条校验后再通过 SSE 分段返回。
+    first_token_at = time.perf_counter()
+    for start in range(0, len(cleaned), 32):
+        yield "delta", {"text": cleaned[start:start + 32]}
+
     label = "由 AI 生成，请核对引用"
     msg_id = _store_message(
         conversation_id or 0, "assistant", cleaned,
         model_name=getattr(gateway().primary, "model", "") if gateway().primary else "",
         prompt_version=built.version,
         token_usage=len(cleaned), intent=p.intent, answer_mode=p.mode,
-        incomplete=1 if timed_out else 0,
+        incomplete=int(bool(timed_out or err)),
         latency_ms=int((time.perf_counter() - t_start) * 1000),
     )
     _log_citations(msg_id, p.chunks, referenced)
@@ -347,7 +350,7 @@ def stream_answer(principal, course_id: int, question: str,
         yield "citation", {
             "marker": i, "chunk_id": c.chunk_id, "resource_id": c.resource_id,
             "resource_title": c.resource_title, "page_no": c.page_no,
-            "section_path": c.section_path, "excerpt": c.content[:400],
+            "section_path": c.section_path, "excerpt": moderation.redact_pii(c.content)[:400],
             "valid": i in referenced,
         }
 
@@ -356,8 +359,8 @@ def stream_answer(principal, course_id: int, question: str,
         "mode": p.mode,
         "intent": p.intent,
         "citations": len(p.chunks),
-        "incomplete": timed_out,
+        "incomplete": bool(timed_out or err),
         "label": label,
         "prompt_version": built.version,
-        "first_token_ms": int((first_token_at - t_start) * 1000) if first_token_at else None,
+        "first_token_ms": int((first_token_at - t_start) * 1000),
     }

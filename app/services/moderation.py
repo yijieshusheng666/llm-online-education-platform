@@ -15,7 +15,7 @@ import binascii
 import re
 from dataclasses import dataclass, field
 
-from .. import db
+from .. import config, db
 from ..util import now_iso
 
 # ---------------- 词表（规则层）----------------
@@ -144,18 +144,18 @@ def _record_injection(user_id: int | None, text: str, tags: list[str]) -> None:
         "INSERT INTO moderation_record (target_type, target_id, layer, result, reason,"
         " status, created_at, content_excerpt) VALUES (?,?,?,?,?,?,?,?)",
         ("INPUT", user_id or 0, "INPUT", "BLOCKED", ",".join(tags), "CLOSED",
-         now_iso(), text[:200]),
+         now_iso(), redact_pii(text)[:200]),
     )
     if not user_id:
         return
     rows = db.query(
         "SELECT COUNT(*) AS c FROM moderation_record WHERE layer='INPUT' AND result='BLOCKED'"
-        " AND target_id=? AND created_at >= datetime('now', ?)",
-        (user_id, f"-{600 // 60} minutes"),
+        " AND target_id=? AND datetime(created_at) >= datetime('now', ?)",
+        (user_id, f"-{config.INJECTION_WINDOW_SEC} seconds"),
     )
-    if rows and rows[0]["c"] >= 3:
+    if rows and rows[0]["c"] >= config.INJECTION_MAX_HITS:
         from . import rate_limit
-        rate_limit.lock_chat(user_id)
+        rate_limit.lock_chat(user_id, config.INJECTION_WINDOW_SEC)
 
 
 # ---------------- 输出层 ----------------

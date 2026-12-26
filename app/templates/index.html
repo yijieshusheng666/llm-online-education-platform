@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<div class="app" id="app">
+<div class="app" id="app" inert>
 
   <!-- 移动端顶栏 -->
   <header class="topbar">
@@ -63,7 +63,7 @@
 
     <div class="side-section">
       <div class="side-label">当前课程</div>
-      <select id="courseSelect" class="control select"></select>
+      <select id="courseSelect" class="control select" aria-label="当前课程"></select>
     </div>
 
     <div class="side-section">
@@ -71,7 +71,7 @@
       <div class="kb-status" id="kbStatus">未构建</div>
     </div>
 
-    <div class="side-section grow">
+    <div class="side-section grow" id="conversationSection">
       <div class="side-label">
         <span>最近会话</span>
         <button class="link-btn" id="btnNewConv">＋ 新会话</button>
@@ -111,6 +111,11 @@
             </div>
           </div>
 
+          <div id="guardianNotice" class="card" hidden>
+            <h3>使用智能答疑前，请先告知监护人</h3>
+            <p class="hint">请告知监护人，系统会保存提问与 AI 回答，用于回顾学习记录。请勿在提问中填写个人隐私信息。</p>
+            <button class="primary" type="button" id="btnGuardian">我已告知监护人，启用答疑</button>
+          </div>
           <form class="composer" id="chatForm">
             <textarea id="questionInput" rows="2" placeholder="输入问题，Enter 发送，Shift+Enter 换行" maxlength="1000"></textarea>
             <div class="composer-actions">
@@ -139,7 +144,7 @@
       <div class="view-head">
         <div class="ai-label">AI 预批改 · 教师复核生效</div>
         <h1>作业</h1>
-        <p class="hint">客观题即时判分，主观题进入 AI 预批改；成绩以教师复核结果为准。</p>
+        <p class="hint">客观题按规则判分，主观题由 AI 辅助批改。成绩以教师复核发布的结果为准。</p>
       </div>
       <div class="split">
         <div class="pane pane-list">
@@ -164,6 +169,11 @@
         <button class="seg" id="btnMastery" data-kind="mastery">查看掌握度</button>
         <button class="seg" id="btnReport" data-kind="report">个人学情报告</button>
         <button class="seg" id="btnMistakes" data-kind="mistakes">错题本</button>
+      </div>
+      <div id="classFilter" hidden>
+        <label for="classSelect">查看班级</label>
+        <select id="classSelect" class="control select"></select>
+        <span class="tiny" id="snapshotDate"></span>
       </div>
       <div id="analyticsBody"></div>
     </div>

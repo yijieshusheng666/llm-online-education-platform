@@ -8,9 +8,56 @@ from ..api_util import bad, forbidden, not_found, ok
 from ..roles import Role
 from ..security import audit, current_user, Principal
 from ..services import analytics
-from ..services.scope import class_of
+from ..services.scope import class_of, course_of
+from ..util import jloads
 
 router = APIRouter()
+
+
+def _report_scope(user: Principal, scope_type: str, scope_id: int, course_id: int | None):
+    """生成、读取快照、查询历史与下钻使用相同的权限判断。"""
+    if not user.may("analytics"):
+        raise forbidden("无学情查看权限")
+    if course_id is not None:
+        course_of(user, course_id)
+    if scope_type == "CLASS":
+        if user.is_student:
+            raise forbidden("学生只能查看本人报告")
+        class_of(user, scope_id)
+        if course_id is not None and not db.query_one(
+            "SELECT 1 FROM class_course WHERE class_id=? AND course_id=?", (scope_id, course_id)
+        ):
+            raise forbidden("该班级未绑定此课程")
+        return
+    if scope_type != "PERSONAL":
+        raise bad("scope_type 必须是 PERSONAL 或 CLASS")
+    if scope_id == user.user_id:
+        return
+    if user.is_student:
+        raise forbidden("只能查看本人学情")
+    if not db.query_one("SELECT 1 FROM app_user WHERE id=? AND org_id=?", (scope_id, user.org_id)):
+        raise forbidden("只能查看本机构学情")
+    rows = db.query(
+        "SELECT cm.class_id, cc.course_id FROM class_member cm"
+        " LEFT JOIN class_course cc ON cc.class_id=cm.class_id"
+        " WHERE cm.user_id=? AND cm.role_in_class='STUDENT' AND (? IS NULL OR cc.course_id=?)",
+        (scope_id, course_id, course_id))
+    if not rows or (user.role in (Role.TEACHER, Role.ASSISTANT)
+                    and any(r["class_id"] not in user.class_ids for r in rows)):
+        raise forbidden("只能查看所授班级学生的学情，请指定所授课程")
+
+
+@router.get("/api/analytics/classes")
+def report_classes(course_id: int, user: Principal = Depends(current_user)):
+    """只列出当前账号可查看班级报告的班级。"""
+    if user.role not in (Role.TEACHER, Role.ASSISTANT, Role.COURSE_ADMIN):
+        raise forbidden("无班级学情查看权限")
+    course_of(user, course_id)
+    rows = db.query(
+        "SELECT cg.id, cg.name FROM class_group cg JOIN class_course cc ON cc.class_id=cg.id"
+        " WHERE cg.org_id=? AND cc.course_id=? ORDER BY cg.name, cg.id",
+        (user.org_id, course_id))
+    return ok([dict(r) for r in rows if user.role is Role.COURSE_ADMIN or r["id"] in user.class_ids])
 
 
 @router.get("/api/analytics/mastery")
@@ -21,36 +68,21 @@ def get_mastery(user_id: int | None = None, course_id: int | None = None,
     学生只能查本人；教师可查所授班级学生。
     计算规则见 services/analytics.compute_mastery：难度加权 + 时间衰减 + tanh 归一化。
     """
-    if not user.may("analytics", "read"):
-        raise forbidden("无学情查看权限")
-
-    target = user_id or user.user_id
-    if target != user.user_id:
-        if user.role is Role.STUDENT:
-            audit(user, "MASTERY_ACCESS_DENIED", "USER", target, result="DENIED")
-            raise forbidden("只能查看本人学情")
-        if user.role in (Role.TEACHER, Role.ASSISTANT):
-            member = db.query_one(
-                "SELECT 1 FROM class_member WHERE user_id=? AND class_id IN (SELECT class_id"
-                " FROM class_member WHERE user_id=? AND role_in_class IN ('TEACHER','ASSISTANT'))",
-                (target, user.user_id))
-            if not member:
-                raise forbidden("只能查看所授班级学生的学情")
-        elif user.role not in (Role.COURSE_ADMIN, Role.ADMIN):
-            raise forbidden("无权限")
-
+    target = user_id if user_id is not None else user.user_id
+    if user.is_student and target != user.user_id:
+        audit(user, "MASTERY_ACCESS_DENIED", "USER", target, result="DENIED")
+    _report_scope(user, "PERSONAL", target, course_id)
     if refresh:
-        # 未指定课程时取该生第一门课，避免传 0 导致算不出数据
-        eff_course = course_id
-        if eff_course is None:
-            row = db.query_one(
-                "SELECT course_id FROM class_course WHERE class_id IN"
-                " (SELECT class_id FROM class_member WHERE user_id=?) LIMIT 1", (target,))
-            eff_course = row["course_id"] if row else None
-        if eff_course is None:
+        courses = [course_id] if course_id is not None else [
+            r["course_id"] for r in db.query(
+                "SELECT DISTINCT course_id FROM class_course WHERE class_id IN"
+                " (SELECT class_id FROM class_member WHERE user_id=? AND role_in_class='STUDENT')",
+                (target,))]
+        if not courses:
             raise bad("未找到该学生所属课程")
-        analytics.refresh_mastery(target, eff_course)
-        audit(user, "MASTERY_REFRESH", "USER", target, detail=f"course={eff_course}")
+        for cid in courses:
+            analytics.refresh_mastery(target, cid)
+        audit(user, "MASTERY_REFRESH", "USER", target, detail=f"courses={courses}")
 
     mv = analytics.mastery_view(target, course_id)
     mv["user_id"] = target
@@ -59,8 +91,11 @@ def get_mastery(user_id: int | None = None, course_id: int | None = None,
         "SELECT a.*, q.stem, q.difficulty, q.knowledge_point_id, kp.name AS point_name"
         " FROM attempt a JOIN question q ON q.id=a.question_id"
         " LEFT JOIN knowledge_point kp ON kp.id=q.knowledge_point_id"
-        " WHERE a.user_id=? ORDER BY a.attempted_at DESC LIMIT 200",
-        (target,),
+        " WHERE a.user_id=? AND (? IS NULL OR q.course_id=?)"
+        " AND (a.submission_id IS NULL OR EXISTS (SELECT 1 FROM submission s"
+        " WHERE s.id=a.submission_id AND s.status='PUBLISHED'))"
+        " ORDER BY a.attempted_at DESC, a.id DESC LIMIT 200",
+        (target, course_id, course_id),
     )
     mv["drilldown_attempts"] = [{
         "attempt_id": r["id"],
@@ -92,39 +127,16 @@ def get_report(scope_type: str = Query("PERSONAL"), scope_id: int | None = None,
         snap = db.query_one("SELECT * FROM report_snapshot WHERE id=?", (snapshot_id,))
         if not snap:
             raise not_found("快照不存在")
-        if user.role is Role.STUDENT and snap["scope_type"] != "PERSONAL":
-            raise forbidden("学生只能查看本人报告")
-        if user.role is Role.STUDENT and snap["scope_id"] != user.user_id:
-            raise forbidden("学生只能查看本人报告")
-        if user.role in (Role.TEACHER, Role.ASSISTANT) and snap["scope_type"] == "CLASS":
-            if snap["scope_id"] not in user.class_ids:
-                raise forbidden("只能查看所授班级的报告")
-        import json as _json
+        _report_scope(user, snap["scope_type"], snap["scope_id"], snap["course_id"] or None)
         return ok({"snapshot_id": snap["id"], "scope_type": snap["scope_type"],
                     "scope_id": snap["scope_id"], "stat_date": snap["stat_date"],
-                    "content": _json.loads(snap["content_json"]),
+                    "content": jloads(snap["content_json"]),
                     "calc_version": snap["calc_version"],
                     "generated_at": snap["generated_at"], "reused": True})
 
     st = scope_type.upper()
-    if st not in ("PERSONAL", "CLASS"):
-        raise bad("scope_type 必须是 PERSONAL 或 CLASS")
-
-    sid = scope_id or user.user_id
-    if st == "PERSONAL":
-        if user.role is Role.STUDENT and sid != user.user_id:
-            raise forbidden("学生只能查看本人报告")
-        if user.role in (Role.TEACHER, Role.ASSISTANT):
-            member = db.query_one(
-                "SELECT 1 FROM class_member WHERE user_id=? AND class_id IN"
-                " (SELECT class_id FROM class_member WHERE user_id=?)", (sid, user.user_id))
-            if not member:
-                raise forbidden("只能查看所授班级学生的报告")
-    else:
-        class_of(user, sid)
-        if user.role is Role.STUDENT:
-            raise forbidden("学生无权查看班级报告")
-
+    sid = scope_id if scope_id is not None else user.user_id
+    _report_scope(user, st, sid, course_id)
     result = analytics.snapshot(st, sid, course_id)
     audit(user, "REPORT_VIEW", st, sid, detail=f"snapshot={result['snapshot_id']}")
     return ok(result)
@@ -133,11 +145,10 @@ def get_report(scope_type: str = Query("PERSONAL"), scope_id: int | None = None,
 @router.get("/api/analytics/report/history")
 def report_history(scope_type: str = Query("PERSONAL"), scope_id: int | None = None,
                     user: Principal = Depends(current_user)):
-    sid = scope_id or user.user_id
-    if user.role is Role.STUDENT and (scope_type.upper() != "PERSONAL" or sid != user.user_id):
-        raise forbidden("学生只能查看本人报告")
+    sid = scope_id if scope_id is not None else user.user_id
+    _report_scope(user, scope_type.upper(), sid, None)
     rows = db.query(
-        "SELECT id, scope_type, scope_id, stat_date, calc_version, generated_at"
+        "SELECT id, scope_type, scope_id, NULLIF(course_id,0) AS course_id, stat_date, calc_version, generated_at"
         " FROM report_snapshot WHERE scope_type=? AND scope_id=? ORDER BY stat_date DESC",
         (scope_type.upper(), sid),
     )
@@ -145,11 +156,13 @@ def report_history(scope_type: str = Query("PERSONAL"), scope_id: int | None = N
 
 
 @router.get("/api/analytics/mistakes")
-def get_mistakes(user: Principal = Depends(current_user)):
+def get_mistakes(course_id: int | None = None, user: Principal = Depends(current_user)):
     """错题本（FR-05-02）。学生本人。"""
     if user.role is not Role.STUDENT:
         raise forbidden("错题本为学生学习数据")
-    return ok(analytics.mistake_list(user.user_id))
+    if course_id is not None:
+        course_of(user, course_id)
+    return ok(analytics.mistake_list(user.user_id, enrolled_only=True, course_id=course_id))
 
 
 @router.get("/api/analytics/mistakes/class")

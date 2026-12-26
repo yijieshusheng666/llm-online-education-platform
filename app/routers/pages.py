@@ -10,10 +10,9 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 
 from .. import config
 from ..security import decode_token, load_principal

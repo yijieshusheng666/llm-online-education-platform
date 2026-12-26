@@ -10,11 +10,11 @@ from __future__ import annotations
 from fastapi import Depends, APIRouter, Request
 
 from .. import db
-from ..api_util import bad, forbidden, not_found, ok
+from ..api_util import bad, forbidden, json_object, not_found, ok, paginate
 from ..roles import Role
 from ..security import audit, current_user, Principal
-from ..util import jdumps, jloads, now_iso
-from ..services import analytics, grading, knowledge
+from ..util import jloads
+from ..services import analytics, grading
 from ..services.scope import course_of
 
 router = APIRouter()
@@ -28,8 +28,8 @@ def practice_questions(course_id: int, chapter_id: int | None = None,
     if user.role is not Role.STUDENT:
         raise forbidden("练习自测面向学生")
     course_of(user, course_id)
-    sql = "SELECT * FROM question WHERE course_id=?"
-    params: list = [course_id]
+    sql = f"SELECT * FROM question q WHERE course_id=? AND {analytics.PRACTICE_VISIBLE}"
+    params: list = [course_id, user.user_id]
     if chapter_id:
         sql += " AND chapter_id=?"
         params.append(chapter_id)
@@ -53,12 +53,30 @@ def practice_questions(course_id: int, chapter_id: int | None = None,
     } for r in rows])
 
 
+def _question(user: Principal, qid):
+    if isinstance(qid, bool) or not str(qid).isascii() or not str(qid).isdigit() or len(str(qid)) > 18:
+        raise bad("每条作答必须包含有效的 question_id")
+    row = db.query_one(f"SELECT q.*, {analytics.PRACTICE_VISIBLE} AS allowed FROM question q WHERE q.id=?",
+                       (user.user_id, int(qid)))
+    if not row:
+        raise not_found("题目不存在")
+    if not row["allowed"] or row["course_id"] not in user.course_ids:
+        raise forbidden("该题目暂不可练习")
+    return row
+
+
+def _answer(item):
+    if not isinstance(item, dict) or not isinstance(item.get("answer"), str):
+        raise bad("每条作答必须包含文本答案")
+    return item["answer"]
+
+
 @router.post("/api/practice/submit")
 async def practice_submit(request: Request, user: Principal = Depends(current_user)):
     """提交练习，即时判分。请求体 {question_id, answer} 或 {answers: [{question_id, answer}]}"""
     if user.role is not Role.STUDENT:
         raise forbidden("练习自测面向学生")
-    payload = await request.json()
+    payload = await json_object(request)
     answers = payload.get("answers")
     if answers is None:
         answers = [{"question_id": payload.get("question_id"),
@@ -67,29 +85,27 @@ async def practice_submit(request: Request, user: Principal = Depends(current_us
         raise bad("answers 必须是非空数组")
 
     results = []
-    for item in answers:
-        qid = item.get("question_id")
-        if not qid:
-            raise bad("每条作答必须包含 question_id")
-        q = db.query_one("SELECT * FROM question WHERE id=?", (int(qid),))
-        if not q:
-            raise not_found(f"题目 {qid} 不存在")
-        course_of(user, q["course_id"])
-        ans = item.get("answer")
-        is_correct = grading.judge_objective(q["qtype"], ans, q["answer"])
-        score = float(q["score"]) if is_correct else 0.0
-        outcome = analytics.record_attempt(user.user_id, q["id"], ans, is_correct, score,
-                                           source="PRACTICE")
-        results.append({
-            "question_id": q["id"],
-            "correct": is_correct,
-            "score": score,
-            "max_score": q["score"],
-            "correct_answer": q["answer"],
-            "mistake_action": outcome,
-        })
+    with db.transaction():
+        courses = set()
+        for item in answers:
+            ans = _answer(item)
+            q = _question(user, item.get("question_id"))
+            is_correct = grading.judge_objective(q["qtype"], ans, q["answer"])
+            score = float(q["score"]) if is_correct else 0.0
+            outcome = analytics.record_attempt(user.user_id, q["id"], ans, is_correct, score,
+                                               source="PRACTICE")
+            courses.add(q["course_id"])
+            results.append({
+                "question_id": q["id"],
+                "correct": is_correct,
+                "score": score,
+                "max_score": q["score"],
+                "correct_answer": q["answer"],
+                "mistake_action": outcome,
+            })
+        for cid in courses:
+            analytics.refresh_mastery(user.user_id, cid)
 
-    # 练习后刷新掌握度（按日增量更新）
     earned = sum(r["score"] for r in results)
     total = sum(r["max_score"] for r in results)
     audit(user, "PRACTICE_SUBMIT", "USER", user.user_id,
@@ -111,16 +127,15 @@ async def redo_mistake(mistake_id: int, request: Request, user: Principal = Depe
                       (mistake_id, user.user_id))
     if not mk:
         raise not_found("错题记录不存在或不属于本人")
-    payload = await request.json()
-    ans = payload.get("answer")
-    q = db.query_one("SELECT * FROM question WHERE id=?", (mk["question_id"],))
-    if not q:
-        raise not_found("题目不存在")
+    payload = await json_object(request)
+    ans = _answer(payload)
+    q = _question(user, mk["question_id"])
 
     is_correct = grading.judge_objective(q["qtype"], ans, q["answer"])
     score = float(q["score"]) if is_correct else 0.0
     outcome = analytics.record_attempt(user.user_id, q["id"], ans, is_correct, score,
                                        source="REDO")
+    analytics.refresh_mastery(user.user_id, q["course_id"])
     return ok({
         "mistake_id": mistake_id,
         "correct": is_correct,
@@ -140,7 +155,8 @@ def mistake_questions(page: int = 1, size: int = 20, user: Principal = Depends(c
     rows = db.query(
         "SELECT m.id AS mistake_id, m.wrong_answer, m.error_at, q.*"
         " FROM mistake m JOIN question q ON q.id=m.question_id"
-        " WHERE m.user_id=? ORDER BY m.error_at DESC", (user.user_id,))
+        f" WHERE m.user_id=? AND {analytics.PRACTICE_VISIBLE} ORDER BY m.error_at DESC",
+        (user.user_id, user.user_id))
     items = [{
         "mistake_id": r["mistake_id"],
         "question_id": r["id"],
@@ -150,6 +166,4 @@ def mistake_questions(page: int = 1, size: int = 20, user: Principal = Depends(c
         "wrong_answer": r["wrong_answer"],
         "error_at": r["error_at"],
     } for r in rows]
-    start = (max(1, page) - 1) * size
-    return ok({"list": items[start:start + size], "total": len(items),
-                "page": page, "size": size})
+    return ok(paginate(items, page, size))

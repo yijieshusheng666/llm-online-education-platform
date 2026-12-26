@@ -6,17 +6,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-
-from app.main import app  # noqa: E402
 
 PASS: list[tuple[str, bool, str]] = []
 PASSWORD = "Demo@12345"
@@ -51,11 +51,23 @@ def sse_events(resp) -> list[tuple[str, dict]]:
 
 
 def main() -> int:
-    client = TestClient(app)
+    # config 在首次导入时读取路径。验收数据、索引和密钥只写入临时目录。
+    with tempfile.TemporaryDirectory(prefix="edu-verify-") as tmp, patch.dict(os.environ, {
+        "EDU_VAR_DIR": tmp, "EDU_DB_PATH": str(Path(tmp) / "edu.db"),
+        "EDU_LLM_PROVIDER": "offline", "EDU_LLM_FALLBACK_PROVIDER": "offline",
+    }):
+        from app import config
+        if config.VAR_DIR != Path(tmp) or config.DB_PATH != Path(tmp) / "edu.db":
+            raise RuntimeError("配置已加载，请在独立进程运行 scripts/verify.py")
+        from app.main import app
+        with TestClient(app) as client:
+            return run_checks(client)
 
+
+def run_checks(client: TestClient) -> int:
     # ---------- 准备 ----------
     from scripts.seed import seed as do_seed
-    info = do_seed(force=True)
+    info = do_seed()
     course_id = info["course_id"]
     assignment_id = info["assignment_id"]
     exam_id = info["exam_id"]
@@ -64,7 +76,7 @@ def main() -> int:
     tea = login(client, "teacher01")
     assistant = login(client, "assistant01")
     admin = login(client, "admin")
-    moderator = login(client, "moderator01")
+    login(client, "moderator01")
     courseadmin = login(client, "courseadmin")
 
     # FR-01-01：学生需完成监护人告知确认后才可使用答疑
@@ -86,9 +98,9 @@ def main() -> int:
     # ===== AC-02 知识库检索 =====
     r = client.get(f"/api/kb/{course_id}/search?q=混合检索的关键词通道作用", headers=stu)
     s = r.json()["data"]
-    from app import db as _db
-    chunk_courses = {c["resource_id"] for c in s["chunks"]}
-    ok_kb = s["hit"] and all(c["page_no"] >= 1 for c in s["chunks"]) and len(s["chunks"]) > 0
+    resource_ids = {r["id"] for r in res}
+    ok_kb = s["hit"] and bool(s["chunks"]) and all(
+        c["resource_id"] in resource_ids and c["page_no"] >= 1 and c["section_path"] for c in s["chunks"])
     record("AC-02", ok_kb,
            f"检索命中 {len(s['chunks'])} 条，最高分 {s['best_score']:.3f}，"
            f"均带页码与小节路径（示例：第 {s['chunks'][0]['page_no']} 页 / "
@@ -104,12 +116,11 @@ def main() -> int:
     deltas = "".join(d.get("text", "") for e, d in events if e == "delta")
     citations = [d for e, d in events if e == "citation"]
     assert done, events
-    conv_id = done[0].get("conversation_id") or None
     # 从 meta 取会话
     conv_id = next((d["conversation_id"] for e, d in events if e == "meta"), None)
-    has_cite = bool(re.search(r"\[\d+\]", deltas))
-    record("AC-03", has_cite and len(citations) >= 1,
-           f"回答含引用标记 {len(set(re.findall(r'\\[(\\d+)\\]', deltas)))} 个，"
+    markers = set(re.findall(r"\[(\d+)\]", deltas))
+    record("AC-03", bool(markers) and len(citations) >= 1,
+           f"回答含引用标记 {len(markers)} 个，"
            f"返回 {len(citations)} 条片段来源；首字 {done[0].get('first_token_ms')}ms")
 
     # 多轮追问
@@ -341,13 +352,13 @@ def main() -> int:
     record("ENV-01", ok_env, "统一返回结构 code/message/data，分页使用 page/size")
 
     # ===== 权限矩阵 =====
-    # 学生不能查审计；助教不能发布成绩？
+    # 学生不能查审计，助教可发布已复核的成绩。
     r_stu_audit = client.get("/api/audit-logs", headers=stu)
     r_asg_review = client.post(f"/api/grading/{gid}/publish", headers=assistant)
     ok_perm = r_stu_audit.status_code == 403
     record("PERM-01", ok_perm, f"学生访问审计日志被拒（{r_stu_audit.status_code}）")
-    record("PERM-02", r_asg_review.status_code in (200, 400),
-           f"助教调用发布成绩接口返回 {r_asg_review.status_code}（表 2-2 中助教为批改辅助权限，可复核；发布按需收敛）")
+    record("PERM-02", r_asg_review.status_code == 200 and r_asg_review.json()["data"]["already"],
+           f"助教调用发布成绩接口返回 {r_asg_review.status_code}（重复发布返回已发布结果）")
 
     # ===== 汇总 =====
     total_n = len(PASS)

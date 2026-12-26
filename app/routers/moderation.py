@@ -4,10 +4,11 @@ from __future__ import annotations
 from fastapi import Depends, APIRouter, Request
 
 from .. import db
-from ..api_util import bad, forbidden, not_found, ok, paginate
+from ..api_util import json_object, bad, conflict, forbidden, not_found, ok, paginate
 from ..roles import Role
 from ..security import audit, current_user, Principal
 from ..util import now_iso
+from ..services.moderation import redact_pii
 
 router = APIRouter()
 
@@ -52,29 +53,33 @@ async def review_record(record_id: int, request: Request, user: Principal = Depe
     if rec["status"] in ("CLOSED", "APPROVED", "REJECTED"):
         raise bad("该记录已处置完毕")
 
-    payload = await request.json()
+    payload = await json_object(request)
     decision = str(payload.get("decision", "")).upper()
     if decision not in ("APPROVE", "REJECT"):
         raise bad("decision 必须是 APPROVE 或 REJECT")
     note = str(payload.get("note", "")).strip()
 
-    db.execute_rowcount(
-        "UPDATE moderation_record SET status=?, handled_by=?, decided_at=?, reason=?"
-        " WHERE id=?",
-        ("APPROVED" if decision == "APPROVE" else "REJECTED", user.user_id, now_iso(),
-         (rec["reason"] or "") + (f" | 处置说明：{note}" if note else ""), record_id),
-    )
-
-    if rec["target_type"] == "RESOURCE":
-        if decision == "APPROVE":
-            db.execute_rowcount("UPDATE resource SET parse_status='PARSED' WHERE id=?",
-                                (rec["target_id"],))
-        else:
-            db.execute_rowcount("UPDATE resource SET parse_status='REJECTED' WHERE id=?",
-                                (rec["target_id"],))
-    elif rec["target_type"] == "MESSAGE" and decision == "APPROVE":
-        db.execute_rowcount(
-            "UPDATE message SET answer_mode='reviewed' WHERE id=?", (rec["target_id"],))
+    with db.transaction():
+        changed = db.execute_rowcount(
+            "UPDATE moderation_record SET status=?, handled_by=?, decided_at=?, reason=?"
+            " WHERE id=? AND status=?",
+            ("APPROVED" if decision == "APPROVE" else "REJECTED", user.user_id, now_iso(),
+             (rec["reason"] or "") + (f" | 处置说明：{note}" if note else ""), record_id, rec["status"]))
+        if not changed:
+            raise conflict("审核状态已改变，请刷新")
+        if rec["target_type"] == "RESOURCE":
+            db.execute_rowcount("UPDATE resource SET parse_status=? WHERE id=?",
+                                ("PARSED" if decision == "APPROVE" else "REJECTED", rec["target_id"]))
+        elif rec["target_type"] == "MESSAGE":
+            if decision == "APPROVE":
+                msg = db.query_one("SELECT content FROM message WHERE id=?", (rec["target_id"],))
+                if msg:
+                    db.execute_rowcount(
+                        "UPDATE message SET content=?, answer_mode='reviewed', unverified=0 WHERE id=?",
+                        (redact_pii(msg["content"]), rec["target_id"]))
+            else:
+                db.execute_rowcount("UPDATE message SET answer_mode='rejected', unverified=1 WHERE id=?",
+                                    (rec["target_id"],))
 
     audit(user, "MODERATION_REVIEW", rec["target_type"], rec["target_id"],
           request.client.host, f"{decision} {note}")
@@ -82,24 +87,37 @@ async def review_record(record_id: int, request: Request, user: Principal = Depe
                 "target_type": rec["target_type"], "target_id": rec["target_id"]})
 
 
+# 课程可由多个班共用，处理人和提问人须在该课程的同一个班级。
+_HANDOFF_SCOPE = """EXISTS (
+    SELECT 1 FROM class_member staff
+    JOIN class_member member ON member.class_id=staff.class_id
+    JOIN class_course cc ON cc.class_id=staff.class_id
+    JOIN class_group cg ON cg.id=staff.class_id
+    WHERE staff.user_id=? AND staff.role_in_class=? AND cg.org_id=?
+      AND member.user_id=handoff.user_id AND cc.course_id=handoff.course_id
+)"""
+
+
 @router.post("/api/handoffs/{handoff_id}/resolve")
 async def resolve_handoff(handoff_id: int, request: Request, user: Principal = Depends(current_user)):
     """转人工处理（FR-04-04）：教师直接回答或沉淀为常见问题。"""
     if user.role not in (Role.TEACHER, Role.ASSISTANT):
         raise forbidden("仅教师或助教可处理转人工问题")
-    h = db.query_one("SELECT * FROM handoff WHERE id=?", (handoff_id,))
-    if not h:
-        raise not_found("待办不存在")
-    payload = await request.json()
+    if not db.query_one(f"SELECT 1 FROM handoff WHERE id=? AND {_HANDOFF_SCOPE}",
+                        (handoff_id, user.user_id, user.role.name, user.org_id)):
+        raise forbidden("只能处理所授班级的待办")
+    payload = await json_object(request)
     answer = str(payload.get("answer", "")).strip()
     if not answer:
         raise bad("请填写回答内容")
     faq = 1 if payload.get("faq") else 0
-    db.execute_rowcount(
+    changed = db.execute_rowcount(
         "UPDATE handoff SET status='RESOLVED', answer=?, handled_by=?, resolved_at=?,"
-        " faq_flag=? WHERE id=?",
+        " faq_flag=? WHERE id=? AND status='PENDING'",
         (answer, user.user_id, now_iso(), faq, handoff_id),
     )
+    if not changed:
+        raise conflict("该待办已处理")
     audit(user, "HANDOFF_RESOLVE", "HANDOFF", handoff_id, request.client.host,
           "faq" if faq else "answer")
     return ok({"handoff_id": handoff_id, "status": "RESOLVED", "faq": bool(faq)})
@@ -110,8 +128,8 @@ def teacher_handoffs(status: str = "PENDING", user: Principal = Depends(current_
     """教师待办（转人工 + 成绩申诉）。"""
     if user.role not in (Role.TEACHER, Role.ASSISTANT):
         raise forbidden("无权限")
-    rows = db.query("SELECT * FROM handoff WHERE status=? ORDER BY created_at ASC",
-                    (status.upper(),))
+    rows = db.query(f"SELECT * FROM handoff WHERE status=? AND {_HANDOFF_SCOPE} ORDER BY created_at ASC",
+                    (status.upper(), user.user_id, user.role.name, user.org_id))
     return ok([{
         "id": r["id"],
         "user_id": r["user_id"],

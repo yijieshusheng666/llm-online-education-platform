@@ -1,10 +1,10 @@
 """运营与审计（FR-10-01、FR-10-02；表 6-2）。"""
 from __future__ import annotations
 
-from fastapi import Depends, APIRouter, Query
+from fastapi import Depends, APIRouter, Request
 
 from .. import config, db
-from ..api_util import forbidden, ok, paginate
+from ..api_util import bad, json_object, forbidden, ok, paginate
 from ..roles import Role
 from ..security import current_user, Principal
 from ..services import analytics
@@ -18,10 +18,13 @@ def usage_summary(org_id: int | None = None, course_id: int | None = None,
     """调用量与成本统计（表 6-2）。权限：平台管理员。"""
     if user.role is not Role.ADMIN:
         raise forbidden("仅平台管理员可查看调用量与成本")
-    params: list = [max(1, days)]
-    where = "WHERE created_at >= datetime('now', ?)"
+    where = "WHERE datetime(created_at) >= datetime('now', ?)"
     sql_day = f"-{max(1, days)} days"
-    params = [sql_day]
+    params: list = [sql_day]
+    if org_id is not None:
+        where += (" AND (course_id IN (SELECT id FROM course WHERE org_id=?)"
+                  " OR (course_id IS NULL AND user_id IN (SELECT id FROM app_user WHERE org_id=?)))")
+        params.extend([org_id, org_id])
     if course_id:
         where += " AND course_id=?"
         params.append(course_id)
@@ -124,15 +127,14 @@ def get_mastery_params(user: Principal = Depends(current_user)):
 
 
 @router.put("/api/config/mastery-params")
-async def put_mastery_params(request, user: Principal = Depends(current_user)):
+async def put_mastery_params(request: Request, user: Principal = Depends(current_user)):
     """掌握度规则参数可配置，变更记录版本（需求 3.2.4、7.5）。"""
     if user.role is not Role.ADMIN:
         raise forbidden("仅平台管理员可修改计算参数")
-    payload = await request.json()
+    payload = await json_object(request)
     try:
         result = analytics.update_params(payload or {}, user.user_id)
     except analytics.CalcError as e:
-        from ..api_util import bad
         raise bad(str(e))
     return ok(result)
 

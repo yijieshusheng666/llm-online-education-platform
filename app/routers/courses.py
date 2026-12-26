@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import json
-import shutil
+from uuid import uuid4
 from pathlib import Path
 
 from fastapi import Depends, APIRouter, Form, Request, UploadFile, File
-from fastapi.responses import JSONResponse
 
 from .. import config, db
-from ..api_util import bad, forbidden, not_found, ok
+from ..api_util import json_object, bad, forbidden, not_found, ok
 from ..roles import Role
 from ..security import audit, current_user, Principal
-from ..util import now_iso, jloads, jdumps
+from ..util import now_iso
 from ..services import knowledge, moderation
 from ..services.parser import ParseError, parse_file
 from ..services.scope import course_of
@@ -63,14 +62,13 @@ def course_payload(course_id: int) -> dict:
 @router.post("/api/courses")
 async def create_course(request: Request, user: Principal = Depends(current_user)):
     """创建课程与章节结构。权限：课程管理员（表 6-2）。"""
-    if not user.may("resource_upload", "write") or user.role not in (
-            Role.COURSE_ADMIN, Role.ADMIN, Role.TEACHER):
-        raise forbidden("仅课程管理员可创建课程结构")
-    if user.role is Role.TEACHER:
+    if user.role is not Role.COURSE_ADMIN:
         raise forbidden("仅课程管理员可创建课程结构")
 
-    payload = await request.json()
-    name = (payload.get("name") or "").strip()
+    payload = await json_object(request)
+    if not isinstance(payload.get("name"), str) or not isinstance(payload.get("subject") or "", str):
+        raise bad("课程名称和学科必须是文本")
+    name = payload["name"].strip()
     if not name:
         raise bad("课程名称不能为空")
     subject = (payload.get("subject") or "").strip() or None
@@ -81,6 +79,15 @@ async def create_course(request: Request, user: Principal = Depends(current_user
         raise bad("章节结构必须是非空数组")
 
     # 结构校验：三维「课程—章节—小节」
+    def sequence(value):
+        try:
+            seq = int(str(value))
+        except ValueError:
+            raise bad("章节序号必须是整数")
+        if not 0 <= seq < 2**63:
+            raise bad("章节序号超出范围")
+        return seq
+
     normalized = []
     for i, ch in enumerate(chapters):
         if not isinstance(ch, dict) or not str(ch.get("title", "")).strip():
@@ -93,10 +100,10 @@ async def create_course(request: Request, user: Principal = Depends(current_user
             if not isinstance(s, dict) or not str(s.get("title", "")).strip():
                 raise bad(f"第 {i + 1} 章第 {j + 1} 个小节缺少标题")
             norm_secs.append({"title": str(s["title"]).strip(),
-                              "seq": int(s.get("seq", j + 1)),
+                              "seq": sequence(s.get("seq", j + 1)),
                               "visible": 0 if s.get("visible") is False else 1})
         normalized.append({"title": str(ch["title"]).strip(),
-                           "seq": int(ch.get("seq", i + 1)),
+                           "seq": sequence(ch.get("seq", i + 1)),
                            "visible": 0 if ch.get("visible") is False else 1,
                            "sections": norm_secs})
 
@@ -127,15 +134,7 @@ def get_course(course_id: int, user: Principal = Depends(current_user)):
 
 @router.get("/api/courses")
 def list_courses(user: Principal = Depends(current_user)):
-    if user.role is Role.STUDENT:
-        ids = list(user.course_ids)
-        if not ids:
-            return ok([])
-        rows = db.query(
-            f"SELECT * FROM course WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id",
-            ids,
-        )
-    elif user.role in (Role.TEACHER, Role.ASSISTANT):
+    if user.role in (Role.STUDENT, Role.TEACHER, Role.ASSISTANT):
         ids = list(user.course_ids)
         if not ids:
             return ok([])
@@ -144,7 +143,7 @@ def list_courses(user: Principal = Depends(current_user)):
             ids,
         )
     else:
-        rows = db.query("SELECT * FROM course ORDER BY id")
+        rows = db.query("SELECT * FROM course WHERE org_id=? ORDER BY id", (user.org_id,))
     return ok([{"id": r["id"], "name": r["name"], "subject": r["subject"],
                 "status": r["status"]} for r in rows])
 
@@ -157,6 +156,7 @@ def list_resources(course_id: int, chapter_id: int | None = None, user: Principa
         "FROM resource r JOIN chapter c ON c.id=r.chapter_id "
         "LEFT JOIN chapter p ON p.id=c.parent_id "
         "WHERE c.course_id=?" + (" AND r.chapter_id=?" if chapter_id else "") +
+        (" AND r.parse_status='PARSED'" if user.is_student else "") +
         " ORDER BY p.seq, c.seq, r.version DESC, r.id",
         [course_id] + ([chapter_id] if chapter_id else []),
     )
@@ -212,6 +212,8 @@ async def upload_resource(
         prev = db.query_one("SELECT * FROM resource WHERE id=?", (replace_resource_id,))
         if not prev:
             raise not_found("待替换的资源不存在")
+        if prev["chapter_id"] != chapter_id:
+            raise bad("替换资源必须属于当前小节")
         version = int(prev["version"]) + 1
 
     stored_name = ""
@@ -220,11 +222,11 @@ async def upload_resource(
     if file is not None and file.filename:
         raw_bytes = await file.read()
         suffix = Path(file.filename).suffix.lower()
-        stored_name = f"{course['id']}_{chapter_id}_{now_iso().replace(':', '').replace('-', '')}{suffix}"
+        stored_name = f"{course['id']}_{chapter_id}_{uuid4().hex}{suffix}"
         saved_path = config.UPLOAD_DIR / stored_name
-        saved_path.write_bytes(raw_bytes)
-        if not saved_path.stat().st_size:
+        if not raw_bytes:
             raise bad("上传文件为空")
+        saved_path.write_bytes(raw_bytes)
 
     if file is None or not file.filename:
         raise bad("必须上传资源文件")
@@ -252,12 +254,12 @@ async def upload_resource(
                   "资源已保存，解析失败")
 
     db.execute_rowcount(
-        "UPDATE resource SET parse_status='PARSED', page_count=? WHERE id=?",
+        "UPDATE resource SET page_count=? WHERE id=?",
         (doc.page_count, res_id),
     )
 
     # 敏感内容检测（FR-09-01）
-    flat = "\n".join(b.text for b in doc.blocks)[:4000]
+    flat = "\n".join(b.text for b in doc.blocks)
     unsafe = moderation.detect_unsafe(flat)
     if unsafe:
         moderation.record_resource_review(res_id, "资源含敏感内容：" + ",".join(unsafe), flat)
@@ -267,6 +269,7 @@ async def upload_resource(
         return ok({"resource_id": res_id, "parse_status": "REVIEW",
                    "message": "资源已上传，进入内容审核队列，审核通过前不可见"}, "待审核")
 
+    db.execute_rowcount("UPDATE resource SET parse_status='PARSED' WHERE id=?", (res_id,))
     audit(user, "RESOURCE_UPLOAD", "RESOURCE", res_id, request.client.host, title)
     return ok({
         "resource_id": res_id,
@@ -312,5 +315,5 @@ def kb_search(courseId: int, q: str, top_n: int = 8, chapter_id: int | None = No
     chunks = knowledge.search(courseId, q, top_n=top_n, chapter_id=chapter_id)
     return ok({"query": q, "threshold": config.SIM_THRESHOLD,
                 "best_score": chunks[0].score if chunks else 0.0,
-                "hit": bool(chunks) and chunks[0].score >= config.SIM_THRESHOLD,
+                "hit": knowledge.relevant(q, chunks)[0],
                 "chunks": [c.public() for c in chunks]})

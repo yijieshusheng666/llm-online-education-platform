@@ -18,7 +18,7 @@ import json
 import re
 from typing import Iterator
 
-from .base import ChatMessage, LLMChunk, LLMRequest, LLMResult, rough_tokens
+from .base import LLMChunk, LLMRequest, LLMResult, rough_tokens
 
 CITE_BLOCK = re.compile(r"【片段(\d+)】\s*(.*?)(?=【片段\d+】|\Z)", re.S)
 SENT_SPLIT = re.compile(r"(?<=[。！？；\n])")
@@ -223,7 +223,7 @@ class OfflineProvider:
                 "max_score": max_score,
                 "reason": reason,
             })
-        total = round(sum(i["score"] for i in items), 1)
+        total = round(sum(i["score"] for i in items), 2)
         return json.dumps({
             "items": items,
             "total_score": total,

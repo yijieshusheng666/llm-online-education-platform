@@ -10,14 +10,11 @@
 """
 from __future__ import annotations
 
-import json
 import math
-from datetime import date, datetime
-from typing import Any
+from datetime import datetime
 
 from .. import config, db
 from ..util import jdumps, jloads, now_iso, parse_iso, today
-from . import moderation
 
 
 class CalcError(Exception):
@@ -33,7 +30,7 @@ def current_params() -> tuple[dict, str]:
     )
     if not row:
         params = dict(config.MASTERY_DEFAULT_PARAMS)
-        vid = db.execute(
+        db.execute(
             "INSERT INTO config_item (key, value_json, version, updated_at) VALUES (?,?,?,?)",
             ("mastery_params", jdumps(params), 1, now_iso()),
         )
@@ -41,19 +38,34 @@ def current_params() -> tuple[dict, str]:
     return jloads(row["value_json"], dict(config.MASTERY_DEFAULT_PARAMS)), f"v{row['version']}"
 
 
+@db.transaction()
 def update_params(new_params: dict, operator_id: int | None = None) -> dict:
     """更新参数并记录新版本（不重算历史报告）。"""
     cur, ver = current_params()
+    if not new_params or set(new_params) - set(config.MASTERY_DEFAULT_PARAMS):
+        raise CalcError("请提供有效的掌握度参数")
     merged = {**cur, **new_params}
+
+    def positive(key, value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise CalcError(f"{key} 必须是数字")
+        if isinstance(value, bool) or not math.isfinite(number) or number <= 0:
+            raise CalcError(f"{key} 必须是有限正数")
+        return number
+
     for key in ("half_life_days", "scale_k", "window_attempts"):
-        if key in merged:
-            try:
-                merged[key] = float(merged[key])
-            except (TypeError, ValueError):
-                raise CalcError(f"{key} 必须是数字")
-    if "difficulty_weights" in merged:
-        if not isinstance(merged["difficulty_weights"], dict):
-            raise CalcError("difficulty_weights 必须是对象")
+        merged[key] = positive(key, merged[key])
+    if not merged["window_attempts"].is_integer():
+        raise CalcError("window_attempts 必须是正整数")
+    merged["window_attempts"] = int(merged["window_attempts"])
+    weights = merged["difficulty_weights"]
+    if not isinstance(weights, dict) or not weights or set(weights) - set("12345"):
+        raise CalcError("difficulty_weights 必须是以难度 1 到 5 为键的对象")
+    merged["difficulty_weights"] = {
+        **cur["difficulty_weights"], **{k: positive("难度权重", v) for k, v in weights.items()}
+    }
     version = int(ver.lstrip("v")) + 1
     db.execute(
         "INSERT INTO config_item (key, value_json, version, updated_by, updated_at)"
@@ -76,7 +88,10 @@ def compute_mastery(user_id: int, course_id: int, params: dict | None = None,
     rows = db.query(
         "SELECT a.id, a.question_id, a.is_correct, a.attempted_at, q.knowledge_point_id,"
         " q.difficulty FROM attempt a JOIN question q ON q.id=a.question_id"
-        " WHERE a.user_id=? AND q.course_id=? ORDER BY a.attempted_at DESC",
+        " WHERE a.user_id=? AND q.course_id=?"
+        " AND (a.submission_id IS NULL OR EXISTS (SELECT 1 FROM submission s"
+        " WHERE s.id=a.submission_id AND s.status='PUBLISHED'))"
+        " ORDER BY a.attempted_at DESC, a.id DESC",
         (user_id, course_id),
     )
     weights = {str(k): float(v) for k, v in params.get("difficulty_weights", {}).items()}
@@ -124,32 +139,43 @@ def compute_mastery(user_id: int, course_id: int, params: dict | None = None,
     return out
 
 
+@db.transaction()
 def refresh_mastery(user_id: int, course_id: int) -> dict:
     params, version = current_params()
     rows = compute_mastery(user_id, course_id, params, version)
     stat = today()
     for r in rows:
-        db.execute_rowcount(
-            "DELETE FROM mastery WHERE user_id=? AND knowledge_point_id=? AND stat_date=?",
-            (user_id, r["knowledge_point_id"], stat),
-        )
         db.execute(
             "INSERT INTO mastery (user_id, knowledge_point_id, score, calc_version, stat_date)"
-            " VALUES (?,?,?,?,?)",
+            " VALUES (?,?,?,?,?) ON CONFLICT(user_id, knowledge_point_id, calc_version, stat_date)"
+            " DO UPDATE SET score=excluded.score",
             (user_id, r["knowledge_point_id"], r["score"], version, stat),
         )
     return {"calc_version": version, "updated": len(rows)}
 
 
-def mastery_view(user_id: int, course_id: int | None) -> dict:
+def mastery_view(user_id: int, course_id: int | None, class_id: int | None = None) -> dict:
     params, version = current_params()
+    # 跨日或计算参数更新后，首次查看时补齐当日数据，不改动已生成的报告。
+    missing = db.query(
+        "SELECT DISTINCT q.course_id FROM attempt a JOIN question q ON q.id=a.question_id"
+        " JOIN knowledge_point kp ON kp.id=q.knowledge_point_id AND kp.course_id=q.course_id"
+        " WHERE a.user_id=? AND (? IS NULL OR q.course_id=?)"
+        " AND (? IS NULL OR q.course_id IN (SELECT course_id FROM class_course WHERE class_id=?))"
+        " AND NOT EXISTS (SELECT 1 FROM mastery m WHERE m.user_id=a.user_id"
+        " AND m.knowledge_point_id=kp.id AND m.calc_version=? AND m.stat_date=?)",
+        (user_id, course_id, course_id, class_id, class_id, version, today()))
+    for course in missing:
+        refresh_mastery(user_id, course["course_id"])
     rows = db.query(
         "SELECT m.*, kp.name, kp.chapter_id, ch.title AS chapter_title, ch.parent_id"
         " FROM mastery m JOIN knowledge_point kp ON kp.id=m.knowledge_point_id"
         " LEFT JOIN chapter ch ON ch.id=kp.chapter_id"
         " WHERE m.user_id=? AND m.calc_version=? AND m.stat_date=?"
+        " AND (? IS NULL OR kp.course_id=?)"
+        " AND (? IS NULL OR kp.course_id IN (SELECT course_id FROM class_course WHERE class_id=?))"
         " ORDER BY kp.seq",
-        (user_id, version, today()),
+        (user_id, version, today(), course_id, course_id, class_id, class_id),
     )
     if not rows:
         return {"calc_version": version, "items": [], "by_chapter": [], "overall": None}
@@ -178,6 +204,7 @@ def mastery_view(user_id: int, course_id: int | None) -> dict:
 
 # ---------------- 错题本 ----------------
 
+@db.transaction()
 def record_attempt(user_id: int, question_id: int, answer_text: str | None,
                    is_correct: bool, score: float | None = None,
                    source: str = "PRACTICE", submission_id: int | None = None) -> dict:
@@ -222,13 +249,25 @@ def record_attempt(user_id: int, question_id: int, answer_text: str | None,
     return {"added_to_mistake": False, "removed": False, "streak": streak}
 
 
-def mistake_list(user_id: int) -> list[dict]:
+# 练习、重做、错题本必须同时检查课程和作业归属，避免提前下发标准答案。
+PRACTICE_VISIBLE = """EXISTS (
+    SELECT 1 FROM class_member cm
+    JOIN class_course cc ON cc.class_id=cm.class_id
+    LEFT JOIN assignment a ON a.id=q.assignment_id AND a.class_id=cm.class_id
+    LEFT JOIN submission s ON s.assignment_id=a.id AND s.user_id=cm.user_id
+    WHERE cm.user_id=? AND cm.role_in_class='STUDENT' AND cc.course_id=q.course_id
+      AND (q.assignment_id IS NULL OR a.type='PRACTICE' OR s.status='PUBLISHED')
+)"""
+
+
+def mistake_list(user_id: int, *, enrolled_only: bool = False, course_id: int | None = None) -> list[dict]:
+    scope = f" AND {PRACTICE_VISIBLE}" if enrolled_only else ""
     rows = db.query(
         "SELECT m.*, q.stem, q.answer, q.qtype, q.knowledge_point_id, kp.name AS point_name"
         " FROM mistake m JOIN question q ON q.id=m.question_id"
         " LEFT JOIN knowledge_point kp ON kp.id=q.knowledge_point_id"
-        " WHERE m.user_id=? ORDER BY m.error_at DESC",
-        (user_id,),
+        f" WHERE m.user_id=? AND (? IS NULL OR q.course_id=?){scope} ORDER BY m.error_at DESC",
+        (user_id, course_id, course_id) + ((user_id,) if enrolled_only else ()),
     )
     return [{
         "id": r["id"],
@@ -245,15 +284,19 @@ def mistake_list(user_id: int) -> list[dict]:
     } for r in rows]
 
 
-def class_mistake_distribution(class_id: int) -> list[dict]:
+def class_mistake_distribution(class_id: int, course_id: int | None = None) -> list[dict]:
     rows = db.query(
         "SELECT q.knowledge_point_id, kp.name, COUNT(*) AS cnt,"
         " COUNT(DISTINCT m.user_id) AS students"
         " FROM mistake m JOIN question q ON q.id=m.question_id"
-        " JOIN assignment a ON a.id=q.assignment_id AND a.class_id=?"
+        " JOIN class_member cm ON cm.user_id=m.user_id AND cm.role_in_class='STUDENT'"
+        " JOIN class_course cc ON cc.class_id=cm.class_id AND cc.course_id=q.course_id"
+        " LEFT JOIN assignment a ON a.id=q.assignment_id"
         " LEFT JOIN knowledge_point kp ON kp.id=q.knowledge_point_id"
+        " WHERE cm.class_id=? AND (a.id IS NULL OR a.class_id=cm.class_id)"
+        " AND (? IS NULL OR q.course_id=?)"
         " GROUP BY q.knowledge_point_id ORDER BY cnt DESC LIMIT 20",
-        (class_id,),
+        (class_id, course_id, course_id),
     )
     return [{"knowledge_point_id": r["knowledge_point_id"], "name": r["name"],
              "count": r["cnt"], "students": r["students"]} for r in rows]
@@ -264,30 +307,28 @@ def class_mistake_distribution(class_id: int) -> list[dict]:
 def build_report(scope_type: str, scope_id: int, course_id: int | None = None) -> dict:
     """生成报告内容。scope_type: PERSONAL / CLASS。"""
     if scope_type == "PERSONAL":
-        return _personal_report(scope_id)
+        return _personal_report(scope_id, course_id)
     return _class_report(scope_id, course_id)
 
 
-def _personal_report(user_id: int) -> dict:
-    params, version = current_params()
-    mv = mastery_view(user_id, None)
-    rows = db.query(
-        "SELECT COUNT(*) AS total,"
-        " SUM(CASE WHEN status IN ('SUBMITTED','LATE','PRECHECKED','PUBLISHED') THEN 1 ELSE 0 END) AS done"
-        " FROM submission WHERE user_id=? AND is_draft=0",
-        (user_id,),
-    )
-    total = rows[0]["total"] if rows else 0
-    done = rows[0]["done"] if rows else 0
+def _personal_report(user_id: int, course_id: int | None) -> dict:
+    mv = mastery_view(user_id, course_id)
+    version = mv["calc_version"]
+    params = (user_id, course_id, course_id)
+    progress = db.query_one(
+        "SELECT COUNT(*) AS total, COUNT(s.id) AS done FROM assignment a"
+        " JOIN class_member cm ON cm.class_id=a.class_id AND cm.role_in_class='STUDENT'"
+        " LEFT JOIN submission s ON s.assignment_id=a.id AND s.user_id=cm.user_id AND s.is_draft=0"
+        " WHERE cm.user_id=? AND (? IS NULL OR a.course_id=?)", params)
+    total, done = progress["total"], progress["done"]
     attempts = db.query_one(
-        "SELECT COUNT(*) AS c, COALESCE(SUM(CASE WHEN is_correct=1 THEN 1 ELSE 0 END),0) AS ok"
-        " FROM attempt WHERE user_id=?",
-        (user_id,),
-    )
+        "SELECT COUNT(*) AS c, COALESCE(SUM(a.is_correct),0) AS ok"
+        " FROM attempt a JOIN question q ON q.id=a.question_id"
+        " WHERE a.user_id=? AND (? IS NULL OR q.course_id=?)", params)
     stay = db.query_one(
-        "SELECT COALESCE(SUM(stay_seconds),0) AS s FROM learning_progress WHERE user_id=?",
-        (user_id,),
-    )
+        "SELECT COALESCE(SUM(p.stay_seconds),0) AS s FROM learning_progress p"
+        " JOIN resource r ON r.id=p.resource_id JOIN chapter ch ON ch.id=r.chapter_id"
+        " WHERE p.user_id=? AND (? IS NULL OR ch.course_id=?)", params)
 
     weak = sorted(mv["items"], key=lambda i: i["score"])[:3] if mv["items"] else []
     return {
@@ -324,7 +365,7 @@ def _class_report(class_id: int, course_id: int | None) -> dict:
     )
     scores_by_student = []
     for m in members:
-        mv = mastery_view(m["user_id"], course_id)
+        mv = mastery_view(m["user_id"], course_id, class_id)
         if mv["items"]:
             scores_by_student.append(mv["overall"])
 
@@ -342,12 +383,11 @@ def _class_report(class_id: int, course_id: int | None) -> dict:
             dist["90-100"] += 1
 
     subs = db.query_one(
-        "SELECT COUNT(*) AS total,"
-        " COALESCE(SUM(CASE WHEN s.is_draft=0 THEN 1 ELSE 0 END),0) AS submitted"
-        " FROM submission s JOIN assignment a ON a.id=s.assignment_id WHERE a.class_id=?",
-        (class_id,),
-    )
-    common = class_mistake_distribution(class_id)
+        "SELECT COUNT(*) AS total, COUNT(s.id) AS submitted FROM assignment a"
+        " JOIN class_member cm ON cm.class_id=a.class_id AND cm.role_in_class='STUDENT'"
+        " LEFT JOIN submission s ON s.assignment_id=a.id AND s.user_id=cm.user_id AND s.is_draft=0"
+        " WHERE a.class_id=? AND (? IS NULL OR a.course_id=?)", (class_id, course_id, course_id))
+    common = class_mistake_distribution(class_id, course_id)
 
     return {
         "scope_type": "CLASS",
@@ -355,7 +395,7 @@ def _class_report(class_id: int, course_id: int | None) -> dict:
         "class_name": cls["name"],
         "stat_date": today(),
         "calc_version": version,
-        "student_count": len(scores_by_student),
+        "student_count": len(members),
         "mastery_average": round(sum(scores_by_student) / len(scores_by_student), 2)
         if scores_by_student else None,
         "mastery_distribution": dist,
@@ -370,43 +410,35 @@ def _class_report(class_id: int, course_id: int | None) -> dict:
 
 def _progress_gap(class_id: int, course_id: int | None) -> list[dict]:
     rows = db.query(
-        "SELECT a.id, a.title, COUNT(s.id) AS submitted,"
-        " (SELECT COUNT(*) FROM class_member cm WHERE cm.class_id=a.class_id"
-        "  AND cm.role_in_class='STUDENT') AS total"
-        " FROM assignment a LEFT JOIN submission s ON s.assignment_id=a.id AND s.is_draft=0"
-        " WHERE a.class_id=? GROUP BY a.id ORDER BY a.created_at DESC LIMIT 10",
-        (class_id,),
+        "SELECT a.id, a.title, COUNT(s.id) AS submitted, COUNT(cm.user_id) AS total"
+        " FROM assignment a LEFT JOIN class_member cm ON cm.class_id=a.class_id AND cm.role_in_class='STUDENT'"
+        " LEFT JOIN submission s ON s.assignment_id=a.id AND s.user_id=cm.user_id AND s.is_draft=0"
+        " WHERE a.class_id=? AND (? IS NULL OR a.course_id=?)"
+        " GROUP BY a.id ORDER BY a.created_at DESC LIMIT 10",
+        (class_id, course_id, course_id),
     )
     return [{"assignment_id": r["id"], "title": r["title"],
              "submitted": r["submitted"], "students": r["total"],
              "gap": r["total"] - r["submitted"]} for r in rows]
 
 
-def snapshot(scope_type: str, scope_id: int, course_id: int | None = None,
-             force: bool = False) -> dict:
-    """生成快照。同一 (scope, date) 已存在且未 force 时直接返回旧快照（不再变更）。"""
+@db.transaction()
+def snapshot(scope_type: str, scope_id: int, course_id: int | None = None) -> dict:
+    """同一个范围和课程每天只生成一次，不覆盖历史快照。"""
     stat = today()
+    key = (scope_type, scope_id, course_id or 0, stat)
     existing = db.query_one(
-        "SELECT * FROM report_snapshot WHERE scope_type=? AND scope_id=? AND stat_date=?",
-        (scope_type, scope_id, stat),
-    )
-    if existing and not force:
+        "SELECT * FROM report_snapshot WHERE scope_type=? AND scope_id=? AND course_id=? AND stat_date=?",
+        key)
+    if existing:
         return {"snapshot_id": existing["id"], "stat_date": existing["stat_date"],
                 "content": jloads(existing["content_json"], {}), "reused": True,
                 "calc_version": existing["calc_version"]}
     content = build_report(scope_type, scope_id, course_id)
-    if existing:
-        db.execute_rowcount(
-            "UPDATE report_snapshot SET content_json=?, generated_at=?, calc_version=? WHERE id=?",
-            (jdumps(content), now_iso(), content.get("calc_version"), existing["id"]),
-        )
-        sid = existing["id"]
-    else:
-        sid = db.execute(
-            "INSERT INTO report_snapshot (scope_type, scope_id, stat_date, content_json,"
-            " generated_at, calc_version) VALUES (?,?,?,?,?,?)",
-            (scope_type, scope_id, stat, jdumps(content), now_iso(),
-             content.get("calc_version")),
-        )
+    content["course_id"] = course_id
+    sid = db.execute(
+        "INSERT INTO report_snapshot (scope_type, scope_id, course_id, stat_date, content_json,"
+        " generated_at, calc_version) VALUES (?,?,?,?,?,?,?)",
+        (*key, jdumps(content), now_iso(), content["calc_version"]))
     return {"snapshot_id": sid, "stat_date": stat, "content": content,
-            "reused": False, "calc_version": content.get("calc_version")}
+            "reused": False, "calc_version": content["calc_version"]}

@@ -10,14 +10,14 @@ import csv
 import io
 
 from fastapi import Depends, APIRouter, Form, Request
-from fastapi.responses import JSONResponse
 
 from .. import db
 from ..api_util import bad, conflict, fail, forbidden, not_found, ok
-from ..roles import ROLE_BY_NAME, ROLE_LABELS, Role
+from ..roles import ROLE_LABELS, Role
 from ..security import (audit, current_user, decrypt, encrypt, hash_password, issue_token,
                         load_principal, mask_name, mask_phone, now_iso, verify_password, Principal)
 from ..util import now_iso as _now
+from ..services.scope import class_of, course_of
 
 router = APIRouter()
 
@@ -66,7 +66,6 @@ def _role_of(mask: int) -> Role | None:
 
 
 def _role_label(role: Role) -> str:
-    from ..roles import ROLE_LABELS
     return ROLE_LABELS.get(role, role.name)
 
 
@@ -105,9 +104,7 @@ async def import_members(class_id: int, request: Request, user: Principal = Depe
     """批量导入学生（CSV：account,name,phone[,password]）。"""
     if user.role not in (Role.COURSE_ADMIN, Role.ADMIN):
         raise forbidden("仅课程管理员或平台管理员可编排班级")
-    cls = db.query_one("SELECT * FROM class_group WHERE id=?", (class_id,))
-    if not cls:
-        raise not_found("班级不存在")
+    cls = class_of(user, class_id)
 
     form = await request.form()
     upload = form.get("file")
@@ -158,9 +155,9 @@ def move_member(class_id: int, user_id: int, to_class_id: int = Form(...), user:
     """调班（FR-01-02）。"""
     if user.role not in (Role.COURSE_ADMIN, Role.ADMIN):
         raise forbidden("仅课程管理员或平台管理员可调班")
-    if not db.query_one("SELECT id FROM class_group WHERE id=?", (to_class_id,)):
-        raise not_found("目标班级不存在")
-    exists = db.query_one("SELECT id FROM class_member WHERE class_id=? AND user_id=?",
+    class_of(user, class_id)
+    class_of(user, to_class_id)
+    exists = db.query_one("SELECT id FROM class_member WHERE class_id=? AND user_id=? AND role_in_class='STUDENT'",
                           (class_id, user_id))
     if not exists:
         raise not_found("该学生不在原班级")
@@ -178,10 +175,8 @@ def bind_course(class_id: int, course_id: int = Form(...), user: Principal = Dep
     """开课：班级绑定课程（表 4-1 开课阶段）。"""
     if user.role not in (Role.COURSE_ADMIN, Role.ADMIN, Role.TEACHER):
         raise forbidden("无权限绑定课程")
-    if not db.query_one("SELECT id FROM class_group WHERE id=?", (class_id,)):
-        raise not_found("班级不存在")
-    if not db.query_one("SELECT id FROM course WHERE id=?", (course_id,)):
-        raise not_found("课程不存在")
+    class_of(user, class_id)
+    course_of(user, course_id)
     if db.query_one("SELECT id FROM class_course WHERE class_id=? AND course_id=?",
                     (class_id, course_id)):
         return ok({"class_id": class_id, "course_id": course_id, "already": True})
