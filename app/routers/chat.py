@@ -205,18 +205,20 @@ async def chat_feedback(msgId: int, request: Request, user: Principal = Depends(
         audit(user, "FEEDBACK_DENIED", "MESSAGE", msgId, result="DENIED")
         raise forbidden("只能对本人会话中的回答做反馈")
 
-    db.execute(
-        "INSERT INTO feedback (message_id, user_id, rating, reason, created_at)"
-        " VALUES (?,?,?,?,?)",
-        (msgId, user.user_id, rating, reason, now_iso()),
-    )
-    # 反馈进入质量抽样队列，由教研定期评估（需求 4.2）
-    db.execute(
-        "INSERT INTO moderation_record (target_type, target_id, layer, result, reason,"
-        " status, created_at, content_excerpt) VALUES (?,?,?,?,?,?,?)",
-        ("FEEDBACK", msgId, "FEEDBACK", rating, reason or "", "SAMPLED",
-         now_iso(), msg["content"][:200]),
-    )
+    # 反馈与教研抽样记录必须同时保存，防止用户收到失败提示后重复提交。
+    with db.transaction():
+        now = now_iso()
+        db.execute(
+            "INSERT INTO feedback (message_id, user_id, rating, reason, created_at)"
+            " VALUES (?,?,?,?,?)",
+            (msgId, user.user_id, rating, reason, now),
+        )
+        db.execute(
+            "INSERT INTO moderation_record (target_type, target_id, layer, result, reason,"
+            " status, created_at, content_excerpt) VALUES (?,?,?,?,?,?,?,?)",
+            ("FEEDBACK", msgId, "FEEDBACK", rating, reason or "", "SAMPLED",
+             now, msg["content"][:200]),
+        )
     return ok({"message_id": msgId, "rating": rating})
 
 

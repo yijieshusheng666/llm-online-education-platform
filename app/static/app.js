@@ -9,10 +9,11 @@
     conversationId: null,
     assignments: [],
     currentAssignment: null,
+    reviewAssignment: null,
   };
 
   const VIEW_TITLES = {
-    chat: "智能答疑", assignments: "作业", analytics: "学情分析",
+    chat: "智能答疑", assignments: "课程作业", analytics: "学情分析",
     review: "批改复核", moderation: "内容审核", ops: "运营审计",
   };
 
@@ -76,11 +77,11 @@
     return "";
   }
   function skeleton(rows = 3) {
-    return `<div class="sk-card">${'<div class="skeleton sk-line w40"></div>'.repeat(1)}${
+    return `<div class="sk-card" role="status" aria-label="加载中">${'<div class="skeleton sk-line w40"></div>'.repeat(1)}${
       '<div class="skeleton sk-line w80"></div>'.repeat(rows)}</div>`;
   }
   function emptyState(text, sub) {
-    return `<div class="state">
+    return `<div class="state" role="status">
       <div class="state-mark"><svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
       <p>${esc(text)}</p>${sub ? `<p class="tiny">${esc(sub)}</p>` : ""}
     </div>`;
@@ -120,9 +121,16 @@
     document.getElementById("userAvatar").textContent = initial;
     document.getElementById("topAvatar").textContent = initial;
 
+    document.getElementById("workspace").textContent = ({
+      STUDENT: "学习空间", TEACHER: "教学空间", ASSISTANT: "教学空间",
+      ADMIN: "平台管理", MODERATOR: "审核工作台", COURSE_ADMIN: "课程管理",
+    })[state.user.role] || "工作台";
+    document.getElementById("today").textContent = new Date().toLocaleDateString("zh-CN", {
+      month: "long", day: "numeric", weekday: "long",
+    });
     applyRoleVisibility();
     updateChatAccess();
-    await loadCourses();
+    if (["STUDENT", "TEACHER", "ASSISTANT", "COURSE_ADMIN"].includes(state.user.role)) await loadCourses();
     bindEvents();
     switchView(defaultView());
     document.getElementById("app").inert = false;
@@ -155,6 +163,8 @@
     document.getElementById("conversationSection").hidden = !allow.chat.includes(r);
     document.getElementById("analyticsTabs").hidden = r !== "STUDENT";
     if (r !== "STUDENT") {
+      VIEW_TITLES.analytics = "班级学情";
+      document.querySelector('.tab[data-view="analytics"] span').textContent = "班级学情";
       document.querySelector("#view-analytics h1").textContent = "班级学情";
       document.querySelector("#view-analytics .hint").textContent = "选择班级查看当日快照，包括掌握度分布、作业进度和常见错题。";
     }
@@ -175,50 +185,63 @@
     sel.innerHTML = "";
     if (!state.courses.length) {
       sel.innerHTML = '<option value="">（无可见课程）</option>';
+      sel.disabled = true;
+      document.getElementById("kbStatus").hidden = true;
       return;
     }
     state.courses.forEach((c) => {
       const o = document.createElement("option");
       o.value = c.id;
-      o.textContent = c.name + "（" + c.status + "）";
+      o.textContent = c.name;
       sel.appendChild(o);
     });
     state.courseId = Number(state.courses[0].id);
-    await refreshKbStatus();
-    await loadConversations();
+    await Promise.all([refreshKbStatus(), loadConversations()]);
   }
 
   async function refreshKbStatus() {
     if (!state.courseId) return;
     const el = document.getElementById("kbStatus");
+    const course = state.courseId;
     el.className = "kb-status";
+    el.textContent = "正在检查知识库…";
     try {
       const s = await api("/api/kb/" + state.courseId + "/status");
+      if (course !== state.courseId) return;
       if (s.status === "READY") {
-        el.textContent = "已就绪 · " + s.chunk_count + " 片段 · v" + s.index_version;
+        el.textContent = "知识库就绪 · " + s.chunk_count + " 个片段 · v" + s.index_version;
         el.classList.add("ready");
       } else if (s.status === "NOT_BUILT") {
-        el.textContent = "未构建（AI 答疑不可用）";
+        el.textContent = "知识库未构建";
         el.classList.add("warn");
       } else {
-        el.textContent = "构建中 / 失败：" + s.status;
+        el.textContent = s.status === "BUILDING" ? "知识库构建中" : "知识库暂不可用";
         el.classList.add("warn");
       }
     } catch (e) {
-      el.textContent = "状态获取失败";
+      if (course === state.courseId) el.textContent = "知识库状态获取失败";
     }
   }
 
   /* ---------------- 视图切换 ---------------- */
   function switchView(view) {
-    document.querySelectorAll(".tab").forEach((t) =>
-      t.classList.toggle("active", t.dataset.view === view));
+    const globalView = view === "moderation" || view === "ops";
+    document.getElementById("courseContext").hidden = globalView;
+    document.getElementById("today").hidden = !globalView;
+    document.querySelectorAll(".tab").forEach((t) => {
+      const active = t.dataset.view === view;
+      t.classList.toggle("active", active);
+      if (active) t.setAttribute("aria-current", "page");
+      else t.removeAttribute("aria-current");
+    });
     document.querySelectorAll(".view").forEach((v) =>
       v.hidden = v.id !== "view-" + view);
     document.getElementById("topbarTitle").textContent = VIEW_TITLES[view] || "";
+    document.title = VIEW_TITLES[view] + " · EDU·COPILOT";
+    document.getElementById("content").scrollTop = 0;
     closeDrawer();
     if (view === "assignments") loadAssignments();
-    if (view === "review") loadReviewList();
+    if (view === "review") loadAssignments(true);
     if (view === "moderation") loadModeration();
     if (view === "ops") loadOps("usage");
     if (view === "analytics") {
@@ -228,8 +251,39 @@
   }
 
   function setSeg(containerId, kind) {
-    document.querySelectorAll("#" + containerId + " .seg").forEach((b) =>
-      b.classList.toggle("active", b.dataset.kind === kind));
+    document.querySelectorAll("#" + containerId + " .seg").forEach((b) => {
+      b.classList.toggle("active", b.dataset.kind === kind);
+      b.setAttribute("aria-pressed", String(b.dataset.kind === kind));
+    });
+  }
+
+  // 窄屏将多列表格改成逐条阅读，列名取自原表头，避免两套文案。
+  function labelTables(root) {
+    for (const table of root.querySelectorAll(".table-wrap table")) {
+      const headers = table.tHead?.rows[0]?.cells;
+      if (!headers || (headers.length < 4 && !table.querySelector(".score-input"))) continue;
+      table.classList.add("stack");
+      for (const row of table.tBodies[0].rows) {
+        for (const cell of row.cells) {
+          if (cell.colSpan === 1) cell.dataset.label = headers[cell.cellIndex].textContent;
+        }
+      }
+    }
+  }
+
+  // 接口返回分页数据，保留数据总数和当前页上下文。
+  function pageControls(container, data, load) {
+    const pages = Math.ceil(data.total / data.size);
+    if (pages <= 1) return;
+    const bar = document.createElement("div");
+    bar.className = "pager";
+    bar.innerHTML = `<span class="tiny">第 ${data.page} / ${pages} 页</span>
+      <button class="ghost mini" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+      <button class="ghost mini" ${data.page >= pages ? "disabled" : ""}>下一页</button>`;
+    const [prev, next] = bar.querySelectorAll("button");
+    prev.onclick = () => load(data.page - 1);
+    next.onclick = () => load(data.page + 1);
+    container.appendChild(bar);
   }
 
   /* ---------------- 移动端抽屉 ---------------- */
@@ -237,22 +291,35 @@
     document.getElementById("sidebar").classList.add("open");
     document.getElementById("scrim").hidden = false;
     document.getElementById("btnMenu").setAttribute("aria-expanded", "true");
+    document.querySelector(".topbar").inert = true;
+    document.getElementById("content").inert = true;
+    document.getElementById("btnCloseSide").focus();
   }
   function closeDrawer() {
+    const scrim = document.getElementById("scrim");
+    if (scrim.hidden) return;
     document.getElementById("sidebar").classList.remove("open");
-    document.getElementById("scrim").hidden = true;
+    scrim.hidden = true;
+    document.querySelector(".topbar").inert = false;
+    document.getElementById("content").inert = false;
     document.getElementById("btnMenu").setAttribute("aria-expanded", "false");
+    document.getElementById("btnMenu").focus();
   }
 
   /* ---------------- 答疑 ---------------- */
+  let historyRequest = 0;
+  let chatSession = 0;
   async function loadConversations() {
+    const request = ++historyRequest;
     if (document.getElementById("conversationSection").hidden) return;
     const box = document.getElementById("convList");
-    box.innerHTML = "";
+    box.innerHTML = '<div class="conv-empty">正在加载…</div>';
     try {
       const data = await api("/api/conversations?course_id=" + state.courseId);
+      if (request !== historyRequest) return;
+      box.replaceChildren();
       if (!data.list.length) {
-        box.innerHTML = '<div class="conv-empty">暂无会话</div>';
+        box.innerHTML = '<div class="conv-empty">还没有会话记录</div>';
         return;
       }
       data.list.forEach((c) => {
@@ -260,33 +327,53 @@
         b.className = "conv-item" + (c.id === state.conversationId ? " active" : "");
         const s = document.createElement("span");
         s.textContent = c.title || ("会话 #" + c.id);
+        b.title = s.textContent;
+        b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2z"/></svg>';
         b.appendChild(s);
         b.onclick = () => openConversation(c.id);
         box.appendChild(b);
       });
-    } catch (e) { /* 忽略 */ }
+    } catch (e) {
+      if (request === historyRequest) box.innerHTML = '<div class="conv-empty">会话记录加载失败</div>';
+    }
   }
 
   async function openConversation(id) {
+    resetChat(false);
+    const session = chatSession;
     state.conversationId = id;
     switchView("chat");
     const scroll = document.getElementById("chatScroll");
-    scroll.innerHTML = "";
+    scroll.innerHTML = skeleton(3);
+    document.getElementById("btnSend").disabled = true;
     document.getElementById("chatEmpty").hidden = true;
     try {
       const conv = await api("/api/conversations/" + id);
+      if (session !== chatSession) return;
+      scroll.replaceChildren();
+      if (!conv.messages.length) document.getElementById("chatEmpty").hidden = false;
       conv.messages.forEach((m) => renderMessage(m.role, m.content, m));
       scroll.scrollTop = scroll.scrollHeight;
       await loadConversations();
-    } catch (e) { toast(e.message); }
+    } catch (e) {
+      if (session === chatSession) { resetChat(); toast(e.message); }
+    } finally {
+      if (session === chatSession) document.getElementById("btnSend").disabled = false;
+    }
   }
 
-  function resetChat() {
+  function resetChat(focus = true) {
+    chatSession++;
     state.conversationId = null;
-    document.getElementById("chatScroll").innerHTML = "";
+    closeCitations(false);
+    document.querySelectorAll(".conv-item.active").forEach((b) => b.classList.remove("active"));
+    document.getElementById("chatScroll").replaceChildren();
     document.getElementById("chatEmpty").hidden = false;
-    document.getElementById("citationPanel").hidden = true;
-    document.getElementById("questionInput").focus();
+    document.getElementById("btnSend").disabled = false;
+    const input = document.getElementById("questionInput");
+    input.value = "";
+    input.dispatchEvent(new Event("input"));
+    if (focus) input.focus();
   }
 
   function renderMessage(role, content, meta = {}, opts = {}) {
@@ -307,7 +394,8 @@
 
     const bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.innerHTML = renderTextWithCitations(content, meta.citations || []);
+    if (role === "user") bubble.textContent = content;
+    else bubble.innerHTML = renderTextWithCitations(content, meta.citations || []);
     body.appendChild(bubble);
 
     if (role === "assistant" && !opts.deferMeta) {
@@ -347,7 +435,7 @@
       w.textContent = "不完整";
       m.appendChild(w);
     }
-    if (meta.id || meta.message_id) {
+    if ((meta.id || meta.message_id) && mode !== "pending_review") {
       const mid = meta.id || meta.message_id;
       const fb = document.createElement("span");
       fb.className = "fb";
@@ -365,7 +453,8 @@
     let html = esc(text);
     html = html.replace(/\[(\d{1,2})\]/g, (all, n) => {
       const c = byMarker[Number(n)];
-      const cls = c && c.valid === false ? "cite-ref invalid" : "cite-ref";
+      if (!c) return all;
+      const cls = c.valid === false ? "cite-ref invalid" : "cite-ref";
       const tip = c ? `来源：${c.resource_title || "资源"} 第 ${c.page_no} 页` : "引用无效";
       return '<button class="' + cls + '" data-marker="' + n + '" title="' + esc(tip) + '">' + n + "</button>";
     });
@@ -383,10 +472,19 @@
         <div class="cc-body">${esc(c.excerpt || "")}</div>
       </div>`).join("");
     panel.hidden = false;
-    body.scrollTop = 0;
+    panel.scrollTop = 0;
+    document.getElementById("cpClose").focus();
   }
 
-  let lastCitations = [];
+  let citationTrigger;
+  function closeCitations(restore = true) {
+    document.getElementById("citationPanel").hidden = true;
+    if (citationTrigger) {
+      citationTrigger.setAttribute("aria-expanded", "false");
+      if (restore) citationTrigger.focus();
+      citationTrigger = null;
+    }
+  }
 
   async function sendQuestion(e) {
     e.preventDefault();
@@ -408,7 +506,8 @@
     bubble.classList.add("streaming");
     bubble.textContent = "";
 
-    lastCitations = [];
+    const session = chatSession;
+    const lastCitations = [];
     holder.wrap._citations = lastCitations;
     let acc = "";
     const fd = new FormData();
@@ -459,11 +558,11 @@
           const name = ev[0] || "delta";
 
           if (name === "meta" && obj.conversation_id) {
-            state.conversationId = obj.conversation_id;
+            if (session === chatSession) state.conversationId = obj.conversation_id;
           } else if (name === "delta") {
             acc += obj.text || "";
             bubble.innerHTML = renderTextWithCitations(acc, lastCitations);
-            scroll.scrollTop = scroll.scrollHeight;
+            if (session === chatSession) scroll.scrollTop = scroll.scrollHeight;
           } else if (name === "citation") {
             lastCitations.push(obj);
           } else if (name === "error") {
@@ -473,47 +572,119 @@
           } else if (name === "done") {
             bubble.innerHTML = renderTextWithCitations(acc, lastCitations);
             holder.body.appendChild(buildMeta(obj));
+            if (session === chatSession) scroll.scrollTop = scroll.scrollHeight;
           }
         }
       }
-      await loadConversations();
+      if (session === chatSession) await loadConversations();
     } catch (err) {
       bubble.textContent = "网络异常：" + err.message;
     } finally {
       bubble.classList.remove("streaming");
-      btn.disabled = false;
-      input.focus();
+      if (session === chatSession) {
+        btn.disabled = false;
+        if (document.activeElement === btn) input.focus();
+      }
     }
   }
 
   /* ---------------- 作业 ---------------- */
-  async function loadAssignments() {
-    const box = document.getElementById("assignmentList");
+  // 作业和批改共用列表，切换页面时保留当前选项及未提交的输入。
+  const lists = {
+    assignment: { page: 1, request: 0, key: "currentAssignment", panel: "assignmentDetail" },
+    review: { page: 1, request: 0, key: "reviewAssignment", panel: "reviewPanel" },
+  };
+
+  function selectWork(box, id) {
+    box.querySelectorAll(".item").forEach((el) => {
+      const selected = el.dataset.id === String(id);
+      el.classList.toggle("active", selected);
+      el.setAttribute("aria-pressed", String(selected));
+    });
+  }
+
+  function showDetail(panel) {
+    const content = document.getElementById("content");
+    if (matchMedia("(max-width:760px)").matches) {
+      const paneTop = panel.closest(".pane").getBoundingClientRect().top;
+      content.scrollTop += paneTop - content.getBoundingClientRect().top - 12;
+    } else {
+      content.scrollTop = 0;
+    }
+  }
+
+  async function loadAssignments(review = false, page) {
+    const prefix = review ? "review" : "assignment";
+    const list = lists[prefix];
+    const request = ++list.request;
+    const box = document.getElementById(prefix + "List");
+    const count = document.getElementById(prefix + "Count");
+    const panel = document.getElementById(list.panel);
+    const pos = box.scrollTop;
+    const changedPage = page && page !== list.page;
+    if (changedPage) {
+      list.page = page;
+      state[list.key] = null;
+      panel.replaceChildren();
+    }
     box.innerHTML = skeleton(2);
+    count.textContent = "";
     try {
-      const data = state.courseId ? await api("/api/assignments?course_id=" + state.courseId + "&size=50") : { list: [] };
-      state.assignments = data.list;
+      const data = state.courseId
+        ? await api(`/api/assignments?course_id=${state.courseId}&size=50&page=${list.page}`)
+        : { list: [], total: 0 };
+      if (request !== list.request) return;
+      if (!review) state.assignments = data.list;
+      count.textContent = data.total;
       if (!data.list.length) {
-        box.innerHTML = emptyState("暂无作业", "教师发布作业后会显示在这里。");
+        box.innerHTML = emptyState("暂无作业");
+        panel.innerHTML = emptyState("当前课程还没有作业", "教师发布作业后会显示在这里。");
+        state[list.key] = null;
         return;
       }
-      box.innerHTML = "";
+      box.replaceChildren();
       data.list.forEach((a) => {
         const b = document.createElement("button");
         b.className = "item";
+        b.dataset.id = a.id;
         const sub = a.my_submission;
+        const done = a.progress?.submitted || 0;
+        const total = a.progress?.students || 0;
         b.innerHTML = `<div class="item-title">${esc(a.title)}</div>
           <div class="item-sub">
-            <span class="badge${a.type === "EXAM" ? " guide" : ""}">${esc(a.type_label)}</span>
-            <span>满分 ${esc(a.total_score)}</span>
-            <span>${a.due_at ? "截止 " + esc(fmtTime(a.due_at)) : "无截止"}</span>
-            ${sub ? `<span class="badge ok">${esc(label(SUBMISSION_STATUS, sub.status, sub.status))}</span>` : ""}
+            <span class="badge${a.type === "EXAM" ? " guide" : " brand"}">${esc(a.type_label)}</span>
+            ${review ? `<span>已交 ${done} / ${total}</span>
+              ${done && done === total ? '<span class="badge ok">全部提交</span>' : ""}`
+              : `<span>满分 ${esc(a.total_score)}</span>
+              ${state.user.role === "STUDENT" ? `<span class="badge${sub && !sub.is_draft ? " ok" : ""}">${sub ? esc(label(SUBMISSION_STATUS, sub.status)) : "未提交"}</span>` : ""}
+              <time>${a.due_at ? "截止 " + esc(fmtTime(a.due_at)) : "无截止时间"}</time>`}
           </div>`;
-        b.onclick = () => openAssignment(a);
+        b.onclick = () => {
+          if (!review && state.currentAssignment?.id === a.id && !panel.querySelector(".state")) {
+            showDetail(panel);
+            return;
+          }
+          if (review) loadSubmissionsFor(a);
+          else openAssignment(a);
+          showDetail(panel);
+        };
         box.appendChild(b);
       });
+      pageControls(box, data, (n) => loadAssignments(review, n));
+      box.scrollTop = changedPage ? 0 : pos;
+      const previous = state[list.key];
+      const selected = data.list.find((a) => a.id === previous?.id);
+      const keepPanel = review ? panel.querySelector("#reviewComment") :
+        selected?.my_submission?.status === previous?.my_submission?.status;
+      if (selected && keepPanel && panel.childElementCount && !panel.querySelector(".state")) {
+        selectWork(box, selected.id);
+      } else if (review) {
+        await loadSubmissionsFor(selected || data.list.find((a) => a.progress?.submitted) || data.list[0]);
+      } else {
+        await openAssignment(selected || data.list.find((a) => a.type !== "EXAM" && !a.my_submission) || data.list[0]);
+      }
     } catch (e) {
-      box.innerHTML = emptyState(e.message);
+      if (request === list.request) box.innerHTML = emptyState(e.message);
     }
   }
 
@@ -562,46 +733,42 @@
 
   async function openAssignment(a) {
     state.currentAssignment = a;
-    document.querySelectorAll("#assignmentList .item").forEach((el, i) =>
-      el.classList.toggle("active", state.assignments[i] && state.assignments[i].id === a.id));
+    selectWork(document.getElementById("assignmentList"), a.id);
 
     const detailBox = document.getElementById("assignmentDetail");
     detailBox.innerHTML = skeleton(3);
     let detail;
     try {
       detail = await api("/api/assignments/" + a.id);
-    } catch (e) { detailBox.innerHTML = emptyState(e.message); return; }
+    } catch (e) { if (state.currentAssignment === a) detailBox.innerHTML = emptyState(e.message); return; }
 
     const isStudent = state.user.role === "STUDENT";
     const sub = a.my_submission;
     let submission;
     try {
       if (sub) submission = await api("/api/submissions/" + sub.id);
-    } catch (e) { detailBox.innerHTML = emptyState(e.message); return; }
+    } catch (e) { if (state.currentAssignment === a) detailBox.innerHTML = emptyState(e.message); return; }
     if (state.currentAssignment !== a) return;
     const saved = readAnswers(submission?.content);
     const canSubmit = isStudent && submission?.status !== "PUBLISHED";
     const acceptsText = detail.submit_mode !== "FILE";
     const acceptsFile = ["FILE", "BOTH"].includes(detail.submit_mode);
 
+    const mode = { TEXT: "文字作答", FILE: "上传附件", BOTH: "文字或附件", ONLINE: "在线作答" };
     let html = `<div class="card-head">
         <div>
           <h2 style="margin:0">${esc(detail.title)}</h2>
-          <p class="muted" style="margin:4px 0 0">${esc(detail.type_label)} · 满分 ${esc(detail.total_score)} · 提交方式 ${esc(detail.submit_mode)}${detail.due_at ? " · 截止 " + esc(fmtTime(detail.due_at)) : ""}</p>
+          <p class="muted" style="margin:4px 0 0">${esc(detail.type_label)} · 满分 ${esc(detail.total_score)} · ${esc(label(mode, detail.submit_mode))}${detail.due_at ? " · 截止 " + esc(fmtTime(detail.due_at)) : ""}</p>
         </div>
       </div>
-      <div class="card">
-        <h3>AI 作答策略</h3>
-        <p style="margin:0">${esc(detail.ai_policy)}</p>
-        ${detail.ai_locked ? '<div class="ai-label warn" style="margin:12px 0 0">考试类作业：AI 作答入口已关闭，仅保留材料检索</div>' : ""}
-      </div>`;
+      <div class="ai-label${detail.ai_locked ? " warn" : ""}">AI 作答规则 · ${esc(detail.ai_policy)}</div>`;
 
     const rubric = detail.subjective_rubric || detail.rubric || [];
     if (rubric.length) {
-      html += `<h3>主观题评分标准</h3>
+      html += `<details class="rubric"><summary>主观题评分标准</summary>
         <div class="table-wrap"><table><thead><tr><th>维度</th><th class="num">分值</th><th>得分要点</th><th>常见扣分</th></tr></thead><tbody>
         ${rubric.map((r) => `<tr><td>${esc(r.dimension)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.points)}</td><td>${esc(r.deduction || "—")}</td></tr>`).join("")}
-        </tbody></table></div>`;
+        </tbody></table></div></details>`;
     }
 
     if (detail.questions && detail.questions.length) {
@@ -614,13 +781,13 @@
     if (isStudent) {
       if (sub) {
         html += `<h3>我的提交</h3>
-          <p class="muted">状态：<span class="badge">${esc(label(SUBMISSION_STATUS, sub.status, sub.status))}</span>${sub.is_draft ? " 草稿" : ""}${sub.late ? " · 逾期提交" : ""} · ${sub.submitted_at ? esc(fmtTime(sub.submitted_at, true)) : "未提交"}</p>`;
+          <p class="muted">状态：<span class="badge">${esc(label(SUBMISSION_STATUS, sub.status, sub.status))}</span>${sub.late ? " · 逾期提交" : ""} · ${sub.submitted_at ? esc(fmtTime(sub.submitted_at, true)) : "未提交"}</p>`;
         {
           if (submission.file_path) html += '<button class="ghost mini" data-download>下载已保存的附件</button>';
           const g = submission.grading;
           if (g && !g.pending_review) {
             html += `<div class="card">
-              <div class="ai-label warn">AI 预批改，以教师复核为准</div>
+              <h3>评分详情</h3>
               <div class="kpis" style="margin:12px 0">
                 <div class="kpi metric accent"><span class="v">${g.total_score ?? "—"}<span style="font-size:14px;font-weight:500;color:var(--muted)"> / ${esc(detail.total_score)}</span></span><span class="k">总分</span></div>
                 <div class="kpi metric"><span class="v">${g.published ? "已发布" : "待确认"}</span><span class="k">成绩状态</span></div>
@@ -653,6 +820,7 @@
     }
 
     detailBox.innerHTML = html;
+    labelTables(detailBox);
     detailBox.scrollTop = 0;
 
     bindDownload(detailBox, submission);
@@ -699,6 +867,7 @@
           method: "POST", headers: { "Idempotency-Key": "sub-" + a.id + "-" + Date.now() }, body: fd,
         });
         toast(result.message || "已保存");
+        if (state.currentAssignment !== a) return;
         await loadAssignments();
         const fresh = state.assignments.find((item) => item.id === a.id);
         if (fresh && state.currentAssignment === a) await openAssignment(fresh);
@@ -767,6 +936,7 @@
               <td class="num">${a.submitted}</td><td class="num">${a.students}</td><td class="num">${a.gap}</td></tr>`).join("")}</tbody>
           </table></div>` : '<p class="muted">当前课程暂无作业。</p>'}
         </section>`;
+      labelTables(body);
     } catch (e) {
       if (request === reportRequest) body.innerHTML = emptyState(e.message);
     }
@@ -806,9 +976,9 @@
               <td class="num">${esc(i.score)}</td></tr>`).join("")}
             </tbody></table></div>
           </div>
-          ${d.drilldown_attempts && d.drilldown_attempts.length ? `<div class="card"><h3>原始作答记录（下钻）</h3>
+          ${d.drilldown_attempts && d.drilldown_attempts.length ? `<div class="card"><h3>原始作答记录</h3>
             <div class="table-wrap"><table><thead><tr><th>题目</th><th>知识点</th><th class="num">难度</th><th>结果</th><th>时间</th></tr></thead><tbody>
-            ${d.drilldown_attempts.slice(0, 30).map((a) => `<tr><td>${esc((a.stem || "").slice(0, 44))}</td><td class="muted">${esc(a.knowledge_point || "—")}</td>
+            ${d.drilldown_attempts.slice(0, 30).map((a) => `<tr><td>${esc(a.stem)}</td><td class="muted">${esc(a.knowledge_point || "—")}</td>
               <td class="num">${esc(a.difficulty)}</td>
               <td>${a.is_correct ? '<span class="badge ok">正确</span>' : '<span class="badge refuse">错误</span>'}</td>
               <td class="tiny">${esc(fmtTime(a.attempted_at, true))}</td></tr>`).join("")}
@@ -817,26 +987,25 @@
         const d = await api("/api/analytics/report?scope_type=PERSONAL" + (state.courseId ? "&course_id=" + state.courseId : ""));
         if (request !== reportRequest) return;
         const c = d.content;
-        body.innerHTML = `<div class="card">
-          <div class="ai-label">报告快照 · ${esc(d.stat_date)} · 计算版本 ${esc(d.calc_version || "")}</div>
+        body.innerHTML = `<div class="tiny">报告快照 · ${esc(d.stat_date)} · 计算版本 ${esc(d.calc_version || "")}</div>
           <div class="kpis">
             <div class="kpi metric accent"><span class="v">${c.mastery_overall ?? "—"}</span><span class="k">综合掌握度</span></div>
             <div class="kpi metric"><span class="v">${esc(c.assignment.completion_rate)}%</span><span class="k">作业完成率（${esc(c.assignment.completed)}/${esc(c.assignment.total)}）</span></div>
             <div class="kpi metric"><span class="v">${esc(c.practice.accuracy)}%</span><span class="k">练习正确率（${esc(c.practice.attempts)} 次）</span></div>
             <div class="kpi metric"><span class="v">${Math.round(c.study_seconds / 60)}</span><span class="k">学习时长（分钟）</span></div>
           </div>
-          <h3>薄弱知识点</h3>
+          <div class="card"><h3>薄弱知识点</h3>
           ${c.weak_points.length ? `<div class="table-wrap"><table><thead><tr><th>知识点</th><th>章节</th><th class="num">掌握度</th></tr></thead><tbody>
             ${c.weak_points.map((w) => `<tr><td>${esc(w.name)}</td><td class="muted">${esc(w.chapter)}</td><td class="num">${esc(w.score)}</td></tr>`).join("")}
           </tbody></table></div>` : '<p class="muted">暂无</p>'}
-          <p class="tiny" style="margin-top:12px">快照一经生成不再变更，后续数据变化体现为新的快照。</p></div>`;
+          <p class="tiny" style="margin-top:12px">按掌握度从低到高列出最多 3 个知识点。</p></div>`;
       } else if (kind === "mistakes") {
         const list = await api("/api/analytics/mistakes" + (state.courseId ? "?course_id=" + state.courseId : ""));
         if (request !== reportRequest) return;
         if (!list.length) { body.innerHTML = `<div class="card">${emptyState("错题本为空", "连续两次答对后自动移出错题本。")}</div>`; return; }
         body.innerHTML = `<div class="card"><h3>错题本（${list.length}）</h3>
           <div class="table-wrap"><table><thead><tr><th>题目</th><th>知识点</th><th>我的作答</th><th>正确答案</th><th class="num">连续答对</th><th></th></tr></thead><tbody>
-          ${list.map((m) => `<tr><td>${esc((m.stem || "").slice(0, 44))}</td><td class="muted">${esc(m.knowledge_point || "—")}</td>
+          ${list.map((m) => `<tr><td>${esc(m.stem)}</td><td class="muted">${esc(m.knowledge_point || "—")}</td>
             <td>${esc(m.wrong_answer || "—")}</td><td>${esc(m.correct_answer || "—")}</td>
             <td class="num">${esc(m.consecutive_correct ?? 0)}</td>
             <td class="actions"><button class="ghost mini" data-redo="${m.id}">重做</button></td></tr>`).join("")}
@@ -846,15 +1015,17 @@
           btn.onclick = () => startRedo(btn);
         });
       }
+      labelTables(body);
     } catch (e) {
-      body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
+      if (request === reportRequest) body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
     }
   }
 
   function startRedo(btn) {
     const cell = btn.parentElement;
-    cell.innerHTML = `<span style="display:inline-flex;gap:6px;align-items:center">
-      <input class="control" style="width:140px;padding:4px 8px" placeholder="输入答案">
+    const request = reportRequest;
+    cell.innerHTML = `<span class="redo-actions">
+      <input class="control" aria-label="重做答案" style="width:140px;padding:4px 8px" placeholder="输入答案">
       <button class="primary sm" data-ok>确定</button>
       <button class="ghost mini" data-cancel>取消</button></span>`;
     const input = cell.querySelector("input");
@@ -865,56 +1036,45 @@
     const submit = async () => {
       const answer = input.value.trim();
       if (!answer) { toast("请输入答案"); return; }
+      if (input.disabled) return;
+      input.disabled = true;
+      cell.querySelectorAll("button").forEach((b) => b.disabled = true);
       try {
         const r = await api("/api/mistakes/" + btn.dataset.redo + "/redo", { method: "POST", body: { answer } });
         toast(r.message);
-        loadAnalytics("mistakes");
-      } catch (e) { toast(e.message); }
+        if (request === reportRequest) loadAnalytics("mistakes");
+      } catch (e) {
+        input.disabled = false;
+        cell.querySelectorAll("button").forEach((b) => b.disabled = false);
+        toast(e.message);
+      }
     };
     cell.querySelector("[data-ok]").onclick = submit;
-    input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } };
+    input.onkeydown = (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") restore();
+      if (e.key === "Enter") { e.preventDefault(); submit(); }
+    };
   }
 
   /* ---------------- 复核 ---------------- */
-  async function loadReviewList() {
-    const box = document.getElementById("reviewList");
-    box.innerHTML = skeleton(2);
-    try {
-      const data = state.courseId ? await api("/api/assignments?course_id=" + state.courseId + "&size=50") : { list: [] };
-      state.assignments = data.list;
-      if (!data.list.length) { box.innerHTML = emptyState("暂无作业"); return; }
-      box.innerHTML = "";
-      data.list.forEach((a) => {
-        const b = document.createElement("button");
-        b.className = "item";
-        const done = a.progress ? a.progress.submitted : 0;
-        const total = a.progress ? a.progress.students : 0;
-        b.innerHTML = `<div class="item-title">${esc(a.title)}</div>
-          <div class="item-sub"><span class="badge${a.type === "EXAM" ? " guide" : ""}">${esc(a.type_label)}</span>
-            <span>已交 ${done}/${total}</span>
-            ${done && done === total ? '<span class="badge ok">全部提交</span>' : ""}</div>`;
-        b.onclick = () => loadSubmissionsFor(a);
-        box.appendChild(b);
-      });
-    } catch (e) {
-      box.innerHTML = emptyState(e.message);
-    }
-  }
-
-  async function loadSubmissionsFor(a) {
-    document.querySelectorAll("#reviewList .item").forEach((el, i) =>
-      el.classList.toggle("active", state.assignments[i] && state.assignments[i].id === a.id));
+  let reviewRequest = 0;
+  async function loadSubmissionsFor(a, page = 1) {
+    const request = ++reviewRequest;
+    state.reviewAssignment = a;
+    selectWork(document.getElementById("reviewList"), a.id);
     const panel = document.getElementById("reviewPanel");
     panel.onkeydown = null;
     panel.innerHTML = skeleton(3);
     try {
-      const data = await api("/api/assignments/" + a.id + "/submissions?size=100");
-      if (!data.list.length) { panel.innerHTML = emptyState("该作业暂无提交"); return; }
+      const data = await api("/api/assignments/" + a.id + "/submissions?size=50&page=" + page);
+      if (request !== reviewRequest || state.reviewAssignment !== a) return;
+      if (!data.list.length) { panel.innerHTML = `<h3>${esc(a.title)}</h3>` + emptyState("该作业暂无提交", "学生提交后，可在这里预批改并复核成绩。"); return; }
       const reviewed = data.list.filter((s) => s.reviewed).length;
       const published = data.list.filter((s) => s.published).length;
       panel.innerHTML = `<div class="card-head"><h3>${esc(a.title)}</h3><span class="badge">共 ${data.total} 份提交</span></div>
         <div class="progress-strip">
-          <div class="ps-top"><span class="ps-label">复核进度</span><span class="ps-val">已复核 ${reviewed} / ${data.list.length} · 已发布 ${published}</span></div>
+          <div class="ps-top"><span class="ps-label">${data.total > data.list.length ? "本页" : ""}复核进度</span><span class="ps-val">已复核 ${reviewed} / ${data.list.length} · 已发布 ${published}</span></div>
           <div class="bar"><i style="width:${Math.round((reviewed / data.list.length) * 100)}%"></i></div>
         </div>
         <div class="table-wrap"><table><thead><tr><th>学生</th><th>状态</th><th class="num">总分</th><th>复核</th><th>发布</th><th></th></tr></thead><tbody>
@@ -927,33 +1087,38 @@
           <td class="actions">${s.grading_id ? `<button class="ghost mini" data-review="${s.grading_id}" data-sub="${s.submission_id}">${s.published ? "查看" : "复核"}</button>` : `<button class="ghost mini" data-precheck="${s.submission_id}">AI 预批改</button>`}</td>
         </tr>`).join("")}
         </tbody></table></div>`;
+      labelTables(panel);
+      pageControls(panel, data, (n) => { loadSubmissionsFor(a, n); showDetail(panel); });
       panel.querySelectorAll("[data-precheck]").forEach((btn) => {
-        btn.onclick = () => runPrecheck(btn.dataset.precheck, a.id);
+        btn.onclick = () => runPrecheck(btn, a, page);
       });
       panel.querySelectorAll("[data-review]").forEach((btn) => {
-        btn.onclick = () => openReview(btn.dataset.review, btn.dataset.sub, a);
+        btn.onclick = () => openReview(btn.dataset.review, btn.dataset.sub, a, page, btn.closest("tr").cells[0].textContent);
       });
     } catch (e) {
-      panel.innerHTML = emptyState(e.message);
+      if (request === reviewRequest) panel.innerHTML = emptyState(e.message);
     }
   }
 
-  async function runPrecheck(submissionId, assignmentId) {
+  async function runPrecheck(btn, assignment, page) {
+    const submissionId = btn.dataset.precheck;
+    btn.disabled = true;
     try {
       toast("AI 预批改中…", 6000);
       const r = await api("/api/submissions/" + submissionId + "/precheck", { method: "POST" });
       toast(r.discarded ? ("转人工评分，" + r.reason) : "预批改完成，请复核", 4000);
-      const a = state.assignments.find((x) => x.id === assignmentId);
-      if (a) loadSubmissionsFor(a);
-    } catch (e) { toast(e.message); }
+      if (btn.isConnected) loadSubmissionsFor(assignment, page);
+    } catch (e) { toast(e.message); btn.disabled = false; }
   }
 
-  async function openReview(gradingId, submissionId, assignment) {
+  async function openReview(gradingId, submissionId, assignment, page, account) {
+    const request = ++reviewRequest;
     const panel = document.getElementById("reviewPanel");
     panel.onkeydown = null;
     panel.innerHTML = skeleton(4);
     try {
       const s = await api("/api/submissions/" + submissionId);
+      if (request !== reviewRequest || state.reviewAssignment !== assignment) return;
       const g = s.grading || {};
       const items = g.items || [];
       const manual = g.precheck_status === "FALLBACK";
@@ -964,11 +1129,14 @@
       const locked = !!g.published;
       const dis = locked ? " disabled" : "";
       panel.innerHTML = `
-        <div class="ai-label warn">AI 预批改，以教师复核为准</div>
+        <div class="card-head">
+          <button class="link-btn" id="backToSubmissions">← 返回提交列表</button>
+          <span class="badge ${locked ? "ok" : "guide"}">${locked ? "成绩已发布" : manual ? "人工评分" : "AI 预批改"}</span>
+        </div>
         ${locked ? '<p class="tiny" style="margin:-4px 0 12px">该成绩已发布，复核面板为只读；如需改动请走成绩申诉流程。</p>' : ""}
         <div class="review-grid">
           <div>
-            <h3 style="margin-top:0">原作答</h3>
+            <h3 style="margin-top:0">${esc(account)} 的作答</h3>
             <div class="answer-box">${esc(answerLines.join("\n") || "（无文本内容）")}</div>
             ${s.file_path ? '<button class="ghost mini" data-download>下载作答附件</button>' : ""}
           </div>
@@ -976,17 +1144,17 @@
             <h3 style="margin-top:0">${manual ? "人工分项评分" : "AI 分项结果"}</h3>
             <div class="table-wrap"><table><thead><tr><th>维度</th><th class="num">得分 / 满分</th><th>判定理由</th></tr></thead><tbody>
             ${items.map((it, i) => `<tr><td>${esc(it.dimension)}</td>
-              <td class="num score"><input class="score-input" data-idx="${i}" data-ai="${esc(it.score)}" type="number" step="any" required min="0" max="${esc(it.max_score)}" value="${esc(it.score)}"${dis}> / ${esc(it.max_score)}</td>
+              <td class="num score"><input class="score-input" aria-label="${esc(it.dimension)}得分" data-idx="${i}" data-ai="${esc(it.score)}" type="number" step="any" required min="0" max="${esc(it.max_score)}" value="${esc(it.score)}"${dis}> / ${esc(it.max_score)}</td>
               <td class="tiny">${esc(it.reason || "")}</td></tr>`).join("")}
             </tbody></table></div>
             ${locked ? "" : '<p class="tiny" style="margin:8px 0 0">请逐项确认得分，保存复核后方可发布。</p>'}
             <div class="total-box" style="margin-top:12px">
               <span class="tb-label">总分</span>
-              <input class="score-input" id="reviewTotal" data-ai="${g.total_score ?? 0}" type="number" step="0.5" value="${g.total_score ?? 0}" readonly${dis}>
+              <input class="score-input" id="reviewTotal" aria-label="总分" data-ai="${g.total_score ?? 0}" type="number" step="0.5" value="${g.total_score ?? 0}" readonly${dis}>
               <span class="tb-label">/ ${esc(assignment.total_score)}</span>
               <span class="tiny" style="margin-left:auto">由分项自动汇总</span>
             </div>
-            <label class="side-label" style="display:block;margin:14px 0 6px;padding:0">总评语</label>
+            <label for="reviewComment" class="side-label" style="display:block;margin:14px 0 6px;padding:0">总评语</label>
             <textarea id="reviewComment" class="control" rows="3"${dis}>${esc(g.comment || "")}</textarea>
             <div id="reviewDiff"></div>
           </div>
@@ -999,18 +1167,26 @@
           <button class="primary" id="btnSaveReview">保存复核</button>
         </div>`}`;
 
+      labelTables(panel);
       bindDownload(panel, s);
+      document.getElementById("backToSubmissions").onclick = () => {
+        loadSubmissionsFor(assignment, page);
+        showDetail(panel);
+      };
+      showDetail(panel);
       if (locked) return;
       const pubBtn = document.getElementById("btnPublish");
       const saveBtn = document.getElementById("btnSaveReview");
       pubBtn.disabled = !g.reviewed;
-      const markDirty = () => { pubBtn.disabled = true; };
+      let revision = 0;
+      const markDirty = () => { revision++; pubBtn.disabled = true; };
       document.getElementById("reviewComment").oninput = markDirty;
       const save = async () => {
         if (saveBtn.disabled) return;
         const invalid = panel.querySelector("[data-idx]:invalid");
         if (invalid) { invalid.reportValidity(); return; }
-        saveBtn.disabled = true;
+        const saving = revision;
+        pubBtn.disabled = saveBtn.disabled = true;
         const newItems = items.map((it, i) => {
           const inp = panel.querySelector('[data-idx="' + i + '"]');
           return { ...it, score: Number(inp.value) || 0 };
@@ -1024,7 +1200,8 @@
               total_score: Number(document.getElementById("reviewTotal").value),
             },
           });
-          pubBtn.disabled = false;
+          if (!saveBtn.isConnected) return;
+          pubBtn.disabled = saving !== revision;
           const diffBox = document.getElementById("reviewDiff");
           diffBox.innerHTML = r.diff.length
             ? `<div class="diff-list"><div class="tiny">修改留痕（${r.diff.length}）</div>${
@@ -1052,32 +1229,41 @@
 
       saveBtn.onclick = save;
       pubBtn.onclick = async () => {
+        pubBtn.disabled = saveBtn.disabled = true;
         try {
           await api("/api/grading/" + gradingId + "/publish", { method: "POST" });
           toast("成绩已发布");
-          const a = state.assignments.find((x) => x.id === assignment.id);
-          if (a) loadSubmissionsFor(a);
-        } catch (e) { toast(e.message); }
+          if (pubBtn.isConnected) { loadSubmissionsFor(assignment, page); showDetail(panel); }
+        } catch (e) { pubBtn.disabled = saveBtn.disabled = false; toast(e.message); }
       };
 
       panel.onkeydown = (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); save(); }
       };
-      const first = panel.querySelector(".score-input");
-      if (first) first.focus();
+      document.getElementById("backToSubmissions").focus({ preventScroll: true });
     } catch (e) {
-      panel.innerHTML = emptyState(e.message);
+      if (request === reviewRequest) panel.innerHTML = emptyState(e.message);
     }
   }
 
   /* ---------------- 审核 ---------------- */
-  async function loadModeration() {
+  let moderationRequest = 0;
+  async function loadModeration(status = "PENDING", page = 1) {
+    const request = ++moderationRequest;
+    const title = { PENDING: "待审核", APPROVED: "已通过", REJECTED: "已驳回" }[status];
+    setSeg("moderationTabs", status);
     const body = document.getElementById("moderationBody");
     body.innerHTML = skeleton(2);
     try {
-      const data = await api("/api/moderation/queue?status=PENDING");
-      if (!data.list.length) { body.innerHTML = `<div class="card">${emptyState("审核队列为空", "命中规则的高风险内容会进入这里。")}</div>`; return; }
-      body.innerHTML = `<div class="card-head"><h3>待处置</h3><span class="badge">${data.total} 条</span></div>
+      const data = await api(`/api/moderation/queue?status=${status}&page=${page}&size=10`);
+      if (request !== moderationRequest) return;
+      if (!data.list.length && page > 1) return loadModeration(status, page - 1);
+      if (!data.list.length) {
+        body.innerHTML = `<div class="card">${emptyState(status === "PENDING" ? "暂无待审核内容" : "暂无" + title + "记录",
+          status === "PENDING" ? "命中审核规则的内容会出现在这里。" : "")}</div>`;
+        return;
+      }
+      body.innerHTML = `<div class="card-head"><h3>${title}</h3><span class="badge brand">${data.total} 条</span></div>
         <div class="queue">${data.list.map((r) => `
         <div class="queue-item" data-id="${r.id}">
           <div class="qi-head">
@@ -1087,14 +1273,15 @@
             <span class="qi-time">${esc(fmtTime(r.created_at, true))}</span>
           </div>
           <div class="qi-excerpt">${esc(r.content_excerpt || "（无内容摘录）")}</div>
-          ${r.readonly ? '<p class="tiny" style="margin:10px 0 0">当前角色为只读</p>' : `
+          ${status !== "PENDING" ? "" : r.readonly ? '<p class="tiny" style="margin:10px 0 0">当前角色为只读</p>' : `
           <div class="qi-actions">
-            <input class="control" placeholder="处置说明（可留空）">
+            <input class="control" aria-label="处置说明" placeholder="处置说明（可留空）">
             <button class="ghost" data-decide="REJECT">驳回</button>
             <button class="primary" data-decide="APPROVE">通过</button>
           </div>`}
         </div>`).join("")}</div>`;
 
+      pageControls(body, data, (n) => { loadModeration(status, n); document.getElementById("content").scrollTop = 0; });
       body.querySelectorAll(".queue-item").forEach((card) => {
         const note = card.querySelector("input");
         card.querySelectorAll("[data-decide]").forEach((btn) => {
@@ -1106,7 +1293,7 @@
                 method: "POST", body: { decision, note: note ? note.value.trim() : "" },
               });
               toast(decision === "APPROVE" ? "已通过" : "已驳回");
-              loadModeration();
+              if (request === moderationRequest) loadModeration(status, page);
             } catch (e) {
               toast(e.message);
               card.querySelectorAll("button").forEach((b) => (b.disabled = false));
@@ -1115,27 +1302,92 @@
         });
       });
     } catch (e) {
-      body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
+      if (request === moderationRequest) body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
     }
   }
 
   /* ---------------- 运营 ---------------- */
-  async function loadOps(kind = "usage") {
+  let opsRequest = 0;
+  const scenes = { answer: "智能答疑", guide: "解题引导", grade: "作业预批改", summary: "会话摘要", moderate: "内容审核" };
+
+  function renderTrend(body, data) {
+    const place = body.querySelector("#usageTrend");
+    if (!data.daily.length) {
+      place.innerHTML = emptyState("暂无模型调用", "所选时段有调用后，这里会显示每日用量。");
+      return;
+    }
+    // SQLite date() 按 UTC 归日，窗口起点和终点可能是非完整日。
+    const today = new Date().toISOString().slice(0, 10);
+    const start = new Date(today);
+    start.setUTCDate(start.getUTCDate() - data.window_days);
+    const daily = new Map(data.daily.map((d) => [d.day, d]));
+    const max = Math.max(1, ...data.daily.map((d) => d.calls));
+    const chart = document.createElement("div");
+    chart.className = "trend";
+    const output = document.getElementById("trendValue");
+    for (let day = new Date(start); day.toISOString().slice(0, 10) <= today; day.setUTCDate(day.getUTCDate() + 1)) {
+      const key = day.toISOString().slice(0, 10);
+      const { calls = 0, tokens = 0 } = daily.get(key) || {};
+      const btn = document.createElement("button");
+      const desc = `${key} · ${fmtInt(calls)} 次调用 · ${fmtInt(tokens)} Token`;
+      btn.setAttribute("aria-label", desc);
+      btn.innerHTML = `<i style="height:${100 * calls / max}%"></i>`;
+      btn.onfocus = btn.onmouseenter = btn.onclick = () => {
+        output.textContent = desc;
+        chart.querySelector(".selected")?.classList.remove("selected");
+        btn.classList.add("selected");
+      };
+      if (calls) output.textContent = desc;
+      chart.appendChild(btn);
+    }
+    const axis = document.createElement("div");
+    axis.className = "trend-axis";
+    axis.innerHTML = `<span>${fmtInt(max)}</span><span>${max % 2 ? "" : fmtInt(max / 2)}</span><span>0</span>`;
+    place.append(axis, chart);
+    place.insertAdjacentHTML("beforeend", `<div class="trend-labels tiny"><span>${start.toISOString().slice(0,10)}</span><span>每日调用次数 · UTC</span><span>${today}</span></div>`);
+  }
+
+  function modelCard(name, slot) {
+    const down = slot.down_until * 1000 > Date.now();
+    const status = !slot.provider ? "未配置" : down ? "冷却中" : slot.consecutive_failures ? "近期异常" : "已就绪";
+    return `<section class="card">
+      <div class="card-head"><h3>${name}</h3><span class="badge ${status === "已就绪" ? "ok" : "guide"}">${status}</span></div>
+      <dl class="model-facts">
+        <dt>供应商</dt><dd>${esc(slot.provider || "—")}</dd>
+        <dt>模型</dt><dd>${esc(slot.model || "—")}</dd>
+        <dt>连续失败</dt><dd>${fmtInt(slot.consecutive_failures)} 次</dd>
+        <dt>最近错误</dt><dd>${esc(slot.last_error || "无")}</dd>
+      </dl>
+    </section>`;
+  }
+
+  async function loadOps(kind = "usage", { days = 30, result = "", page = 1 } = {}) {
+    const request = ++opsRequest;
     setSeg("opsTabs", kind);
     const body = document.getElementById("opsBody");
     body.innerHTML = skeleton(3);
     try {
       if (kind === "usage") {
-        const d = await api("/api/usage/summary?days=30");
+        const d = await api("/api/usage/summary?days=" + days);
+        if (request !== opsRequest) return;
         body.innerHTML = `
           <div class="kpis">
             <div class="kpi metric"><span class="v">${fmtInt(d.total_calls)}</span><span class="k">调用次数（近 ${esc(d.window_days)} 天）</span></div>
             <div class="kpi metric"><span class="v">${fmtInt(d.total_tokens)}</span><span class="k">Token 总量</span></div>
             <div class="kpi metric accent"><span class="v">${fmtMoney(d.total_cost_cny)}</span><span class="k">估算成本</span></div>
           </div>
-          <div class="card"><h3>按场景</h3>
-            <div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">调用</th><th class="num">Prompt</th><th class="num">Completion</th><th class="num">平均耗时</th><th class="num">错误</th><th class="num">成本</th></tr></thead><tbody>
-            ${d.by_scene.map((s) => `<tr><td>${esc(s.scene)}</td><td class="num">${fmtInt(s.calls)}</td><td class="num">${fmtInt(s.prompt_tokens)}</td>
+          <div class="card">
+            <div class="tools"><h3>调用趋势</h3>
+              <span class="tiny" id="trendValue"></span>
+              <select id="usageDays" class="control select" aria-label="统计时段">
+                <option value="7">近 7 天</option><option value="30">近 30 天</option>
+              </select>
+            </div>
+            <div id="usageTrend"></div>
+          </div>
+          <div class="card"><h3>场景用量</h3>
+            <div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">调用</th><th class="num">输入 Token</th><th class="num">输出 Token</th><th class="num">平均耗时</th><th class="num">错误</th><th class="num">成本</th></tr></thead><tbody>
+            ${d.by_scene.map((s) => `<tr><td>${esc(label(scenes, s.scene))}</td><td class="num">${fmtInt(s.calls)}</td><td class="num">${fmtInt(s.prompt_tokens)}</td>
               <td class="num">${fmtInt(s.completion_tokens)}</td><td class="num">${fmtInt(s.avg_latency_ms)}ms</td>
               <td class="num">${s.errors ? `<span class="badge refuse">${fmtInt(s.errors)}</span>` : "0"}</td><td class="num">${fmtMoney(s.cost_cny)}</td></tr>`).join("")
               || '<tr><td colspan="7" class="muted">暂无调用记录</td></tr>'}
@@ -1147,24 +1399,51 @@
               || '<tr><td colspan="2" class="muted">暂无</td></tr>'}
             </tbody></table></div>
           </div>`;
+        const range = document.getElementById("usageDays");
+        range.value = String(days);
+        range.onchange = () => loadOps("usage", { days: Number(range.value) });
+        renderTrend(body, d);
       } else if (kind === "audit") {
-        const d = await api("/api/audit-logs?size=100");
-        body.innerHTML = `<div class="card"><h3>审计日志（${fmtInt(d.total)}）</h3>
+        const params = new URLSearchParams({ page, size: 25 });
+        if (result) params.set("result", result);
+        const d = await api("/api/audit-logs?" + params);
+        if (request !== opsRequest) return;
+        body.innerHTML = `<div class="card">
+          <div class="tools"><h3>审计日志（${fmtInt(d.total)}）</h3>
+            <select id="auditResult" class="control select" aria-label="操作结果">
+              <option value="">全部结果</option>
+              ${Object.entries(AUDIT_RESULT).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}
+            </select>
+          </div>
           <div class="table-wrap"><table><thead><tr><th>时间</th><th>账号</th><th>动作</th><th>对象</th><th>结果</th><th>详情</th></tr></thead><tbody>
           ${d.list.map((r) => `<tr><td class="tiny num">${esc(fmtTime(r.created_at, true))}</td>
             <td>${esc(r.account || "—")}</td><td>${esc(label(AUDIT_ACTION, r.action, r.action))}</td>
             <td class="tiny">${esc((label(TARGET_TYPE, r.target_type, r.target_type) || "") + (r.target_id ? " #" + r.target_id : ""))}</td>
-            <td>${r.result === "DENIED" ? '<span class="badge refuse">拒绝</span>' : `<span class="badge ok">${esc(label(AUDIT_RESULT, r.result, r.result))}</span>`}</td>
-            <td class="tiny mono">${esc((r.detail || "").slice(0, 60))}</td></tr>`).join("")}
+            <td>${r.result === "DENIED" ? '<span class="badge refuse">拒绝</span>' : `<span class="badge ${r.result === "OK" ? "ok" : "guide"}">${esc(label(AUDIT_RESULT, r.result, r.result))}</span>`}</td>
+            <td class="tiny mono">${esc(r.detail || "—")}</td></tr>`).join("") ||
+              '<tr><td colspan="6" class="muted">没有符合条件的记录</td></tr>'}
           </tbody></table></div></div>`;
+        const filter = document.getElementById("auditResult");
+        filter.value = result;
+        filter.onchange = () => loadOps("audit", { result: filter.value });
+        pageControls(body.firstElementChild, d, (n) => loadOps("audit", { result, page: n }));
       } else {
         const d = await api("/api/health");
-        body.innerHTML = `<div class="card"><h3>模型适配层状态</h3>
-          <pre class="code-block">${esc(JSON.stringify(d.llm, null, 2))}</pre>
-          <p class="tiny" style="margin-top:12px">检索相似度阈值：${esc(d.kb_threshold)}（低于该值不进入生成，直接提示未找到）</p></div>`;
+        if (request !== opsRequest) return;
+        body.innerHTML = `<div class="grid2">
+            ${modelCard("主模型", d.llm.primary)}${modelCard("备用模型", d.llm.fallback)}
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>模型服务</h3>
+              <span class="badge ${d.llm.degraded ? "guide" : "ok"}">${d.llm.degraded ? "已降级" : "可用"}</span>
+            </div>
+            <p class="muted">检索相似度低于 ${esc(d.kb_threshold)} 时，系统将提示未找到相关内容。</p>
+            <details><summary>查看原始状态</summary><pre class="code-block">${esc(JSON.stringify(d.llm, null, 2))}</pre></details>
+          </div>`;
       }
+      labelTables(body);
     } catch (e) {
-      body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
+      if (request === opsRequest) body.innerHTML = `<div class="card">${emptyState(e.message)}</div>`;
     }
   }
 
@@ -1176,16 +1455,25 @@
     document.getElementById("btnMenu").onclick = openDrawer;
     document.getElementById("btnCloseSide").onclick = closeDrawer;
     document.getElementById("scrim").onclick = closeDrawer;
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+    matchMedia("(max-width:980px)").addEventListener("change", closeDrawer);
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (!document.getElementById("scrim").hidden) closeDrawer();
+      else closeCitations();
+    });
 
     document.getElementById("courseSelect").onchange = async (e) => {
       state.courseId = Number(e.target.value) || null;
-      resetChat();
-      await refreshKbStatus();
-      await loadConversations();
-      state.currentAssignment = null;
-      document.getElementById("assignmentDetail").textContent = "请选择作业。";
-      document.getElementById("reviewPanel").textContent = "请选择作业。";
+      resetChat(false);
+      refreshKbStatus();
+      loadConversations();
+      state.currentAssignment = state.reviewAssignment = null;
+      lists.assignment.request++;
+      lists.review.request++;
+      reviewRequest++;
+      lists.assignment.page = lists.review.page = 1;
+      document.getElementById("assignmentDetail").replaceChildren();
+      document.getElementById("reviewPanel").replaceChildren();
       switchView(document.querySelector(".tab.active")?.dataset.view || defaultView());
     };
     document.getElementById("btnNewConv").onclick = () => { switchView("chat"); resetChat(); };
@@ -1195,8 +1483,8 @@
       const s = e.target.closest(".suggest");
       if (!s) return;
       const input = document.getElementById("questionInput");
-      input.value = s.textContent.trim();
-      document.getElementById("charCount").textContent = input.value.length + " / 1000";
+      input.value = s.querySelector("span span").textContent.trim();
+      input.dispatchEvent(new Event("input"));
       input.focus();
     });
 
@@ -1219,26 +1507,35 @@
       qInput.style.height = Math.min(qInput.scrollHeight, 180) + "px";
     });
     qInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); document.getElementById("chatForm").requestSubmit(); }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); document.getElementById("chatForm").requestSubmit(); }
     });
-    document.getElementById("cpClose").onclick = () => document.getElementById("citationPanel").hidden = true;
+    document.getElementById("cpClose").onclick = () => closeCitations();
 
     document.getElementById("chatScroll").addEventListener("click", async (e) => {
       const t = e.target.closest(".cite-ref");
       if (t) {
         const msg = t.closest(".msg");
-        showCitations(t.dataset.marker, (msg && msg._citations) || lastCitations);
+        if (citationTrigger === t) { closeCitations(); return; }
+        closeCitations(false);
+        citationTrigger = t;
+        t.setAttribute("aria-expanded", "true");
+        showCitations(t.dataset.marker, msg._citations);
         return;
       }
       const fb = e.target.closest("[data-fb]");
       if (fb) {
+        const buttons = fb.parentElement.querySelectorAll("button");
+        buttons.forEach((b) => { b.disabled = true; });
         try {
           await api("/api/chat/" + fb.dataset.mid + "/feedback", {
             method: "POST", body: { rating: fb.dataset.fb },
           });
+          fb.setAttribute("aria-pressed", "true");
           toast("感谢反馈");
-          fb.parentElement.querySelectorAll("button").forEach((b) => (b.disabled = true));
-        } catch (err) { toast(err.message); }
+        } catch (err) {
+          buttons.forEach((b) => { b.disabled = false; });
+          toast(err.message);
+        }
       }
     });
 
@@ -1249,6 +1546,9 @@
     document.getElementById("btnMastery").onclick = () => loadAnalytics("mastery");
     document.getElementById("btnReport").onclick = () => loadAnalytics("report");
     document.getElementById("btnMistakes").onclick = () => loadAnalytics("mistakes");
+    document.querySelectorAll("#moderationTabs .seg").forEach((btn) => {
+      btn.onclick = () => loadModeration(btn.dataset.kind);
+    });
     document.getElementById("btnUsage").onclick = () => loadOps("usage");
     document.getElementById("btnAudit").onclick = () => loadOps("audit");
     document.getElementById("btnLlmStatus").onclick = () => loadOps("llm");

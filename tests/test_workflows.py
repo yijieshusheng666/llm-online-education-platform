@@ -52,6 +52,33 @@ def test_assistant_courses_and_role_change(school):
     assert s.client.get("/api/auth/me", headers=s.assistant).status_code == 401
 
 
+def test_answer_feedback_and_sampling(school):
+    s = school
+    cid = qa.ensure_conversation(s.student_id, s.course, None, "课程问题")
+    mid = qa._store_message(cid, "assistant", "答疑内容")
+    url = f"/api/chat/{mid}/feedback"
+    payload = {"rating": "UP", "reason": "有帮助"}
+    assert s.client.post(url, headers=s.other, json=payload).status_code == 403
+    assert s.client.post(url, headers=s.student, json=payload).status_code == 200
+    assert len(db.query("SELECT id FROM feedback WHERE message_id=?", (mid,))) == 1
+    record = db.query_one(
+        "SELECT * FROM moderation_record WHERE target_type='FEEDBACK' AND target_id=?", (mid,))
+    assert record["status"] == "SAMPLED" and record["result"] == "UP"
+    assert record["content_excerpt"] == "答疑内容" and record["reason"] == "有帮助"
+
+
+def test_feedback_rolls_back_if_sampling_fails(school):
+    s = school
+    cid = qa.ensure_conversation(s.student_id, s.course, None, "课程问题")
+    mid = qa._store_message(cid, "assistant", "答疑内容")
+    db.execute("CREATE TRIGGER fail_sampling BEFORE INSERT ON moderation_record "
+               "WHEN NEW.target_type='FEEDBACK' BEGIN SELECT RAISE(ABORT, 'sampling failed'); END")
+    client = TestClient(app, raise_server_exceptions=False)
+    r = client.post(f"/api/chat/{mid}/feedback", headers=s.student, json={"rating": "DOWN"})
+    assert r.status_code == 500
+    assert len(db.query("SELECT id FROM feedback WHERE message_id=?", (mid,))) == 0
+
+
 def test_teacher_scope(school):
     s = school
     snap = analytics.snapshot("PERSONAL", s.other_id)

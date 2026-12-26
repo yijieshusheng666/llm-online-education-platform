@@ -4,17 +4,27 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>{% block title %}基于LLM的在线教育辅助平台{% endblock %}</title>
+<link rel="icon" href="/static/mark.svg">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <div class="app" id="app" inert>
 
-  <!-- 移动端顶栏 -->
+  <!-- 导航与课程上下文 -->
   <header class="topbar">
-    <button class="icon-btn" id="btnMenu" aria-label="打开导航" aria-expanded="false">
+    <button class="icon-btn" id="btnMenu" aria-controls="sidebar" aria-label="打开导航" aria-expanded="false">
       <svg viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
+    <div class="breadcrumb"><span id="workspace"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></div>
     <span class="topbar-title" id="topbarTitle">智能答疑</span>
+    <div id="courseContext" class="course-context">
+      <span class="kb-status" id="kbStatus" role="status">未构建</span>
+      <label class="course-field">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7q-4-4-10-2v14q6-2 10 1 4-3 10-1V5q-6-2-10 2v13"/></svg>
+        <select id="courseSelect" class="control select" aria-label="当前课程"></select>
+      </label>
+    </div>
+    <time id="today" class="tiny" hidden></time>
     <span class="uavatar sm" id="topAvatar">U</span>
   </header>
 
@@ -22,11 +32,9 @@
 
   <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <span class="brand-mark">
-        <svg viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-4-.9L3 20.5l1.6-4.6A8.4 8.4 0 0 1 3.6 11.5 8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/></svg>
-      </span>
+      <img src="/static/mark.svg" width="38" height="38" alt="">
       <span class="brand-text">
-        <span class="logo">EDU<span class="dot">·</span>COPILOT</span>
+        <span class="logo">EDU<span>·</span>COPILOT</span>
         <span class="sub">在线教育辅助平台</span>
       </span>
       <button class="icon-btn only-mobile" id="btnCloseSide" aria-label="关闭导航">
@@ -34,6 +42,7 @@
       </button>
     </div>
 
+    <div class="side-label">功能导航</div>
     <nav class="nav" id="nav" aria-label="主导航">
       <button class="tab" data-view="chat">
         <svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-4-.9L3 20.5l1.6-4.6A8.4 8.4 0 0 1 3.6 11.5 8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/></svg>
@@ -41,11 +50,11 @@
       </button>
       <button class="tab" data-view="assignments">
         <svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
-        <span>作业</span>
+        <span>课程作业</span>
       </button>
       <button class="tab" data-view="analytics">
         <svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
-        <span>学情</span>
+        <span>学情分析</span>
       </button>
       <button class="tab" data-view="review">
         <svg viewBox="0 0 24 24" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11.5 11.2 13.7 15.5 9.4"/><path d="M20 12a8 8 0 1 1-3.2-6.4"/></svg>
@@ -61,31 +70,21 @@
       </button>
     </nav>
 
-    <div class="side-section">
-      <div class="side-label">当前课程</div>
-      <select id="courseSelect" class="control select" aria-label="当前课程"></select>
-    </div>
-
-    <div class="side-section">
-      <div class="side-label">知识库</div>
-      <div class="kb-status" id="kbStatus">未构建</div>
-    </div>
-
-    <div class="side-section grow" id="conversationSection">
-      <div class="side-label">
-        <span>最近会话</span>
-        <button class="link-btn" id="btnNewConv">＋ 新会话</button>
-      </div>
+    <div id="conversationSection">
+      <button class="ghost" id="btnNewConv"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建会话</button>
+      <div class="side-label">最近会话</div>
       <div class="conv-list" id="convList"></div>
     </div>
-
+    <div class="side-art" aria-hidden="true"></div>
     <div class="userbox">
       <span class="uavatar" id="userAvatar">U</span>
       <span class="user-meta">
         <span class="uname" id="userName">未登录</span>
         <span class="urole" id="userRole">—</span>
       </span>
-      <button class="link-btn" id="btnLogout" title="退出登录">退出</button>
+      <button class="icon-btn" id="btnLogout" title="退出登录" aria-label="退出登录">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5q-2 0-2 2v12q0 2 2 2h5m0-8h11m-5-5 5 5-5 5"/></svg>
+      </button>
     </div>
   </aside>
 
@@ -95,30 +94,42 @@
     <div class="view view-chat" id="view-chat">
       <div class="chat-layout" id="chatLayout">
         <div class="chat-main">
-          <div class="chat-scroll" id="chatScroll"></div>
+          <div class="chat-scroll" id="chatScroll" role="log" aria-label="答疑记录"></div>
 
           <div class="empty" id="chatEmpty">
-            <div class="empty-mark">
-              <svg viewBox="0 0 24 24" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-4-.9L3 20.5l1.6-4.6A8.4 8.4 0 0 1 3.6 11.5 8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/></svg>
-            </div>
+            <div class="chat-art" aria-hidden="true"><img src="/static/flight.svg" alt=""></div>
             <h1>今天想学点什么？</h1>
-            <p class="hint">提问会从课程材料里找依据，回答中的引用编号可点击展开原文片段与页码。</p>
+            <p class="hint">围绕课程资料提问，点击回答中的引用编号可以查看原文和页码。</p>
             <div class="suggests">
-              <button class="suggest" type="button">什么是检索增强生成？</button>
-              <button class="suggest" type="button">文档切分要注意什么？</button>
-              <button class="suggest" type="button">这道题该怎么入手？</button>
-              <button class="suggest" type="button">课程材料的范围是什么？</button>
+              <button class="suggest" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-3-4-3-4-8a7 7 0 1 1 14 0c0 5-4 5-4 8zM10 21h4m-4-11 2 2 2-2m-2 2v5"/></svg>
+                <span><b>概念解读</b><span>什么是检索增强生成？</span></span>
+              </button>
+              <button class="suggest" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+                <span><b>知识梳理</b><span>文档切分要注意什么？</span></span>
+              </button>
+              <button class="suggest" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21l1-5L17 3a2.8 2.8 0 0 1 4 4L8 20zM14 6l4 4m-4 11h7"/></svg>
+                <span><b>解题提示</b><span>这道题该怎么入手？</span></span>
+              </button>
+              <button class="suggest" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M9 4v16M13 5l4-1 4 15-4 1zM4 8h5"/></svg>
+                <span><b>资料检索</b><span>课程材料的范围是什么？</span></span>
+              </button>
             </div>
           </div>
 
           <div id="guardianNotice" class="card" hidden>
-            <h3>使用智能答疑前，请先告知监护人</h3>
-            <p class="hint">请告知监护人，系统会保存提问与 AI 回答，用于回顾学习记录。请勿在提问中填写个人隐私信息。</p>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 4v5q0 7-8 11-8-4-8-11V6zM8 12l3 3 5-6"/></svg>
+            <h3>首次使用答疑，请先告知监护人</h3>
+            <p class="hint">系统会保存提问和 AI 回答，方便回顾学习记录。请勿在提问中填写个人隐私信息。</p>
             <button class="primary" type="button" id="btnGuardian">我已告知监护人，启用答疑</button>
           </div>
           <form class="composer" id="chatForm">
-            <textarea id="questionInput" rows="2" placeholder="输入问题，Enter 发送，Shift+Enter 换行" maxlength="1000"></textarea>
+            <textarea id="questionInput" aria-label="输入课程问题" rows="2" placeholder="输入你的课程问题…" maxlength="1000"></textarea>
             <div class="composer-actions">
+              <span class="tiny composer-tip">Enter 发送，Shift + Enter 换行</span>
               <span class="counter" id="charCount">0 / 1000</span>
               <button type="submit" class="primary round" id="btnSend" title="发送" aria-label="发送">
                 <svg viewBox="0 0 24 24" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
@@ -127,7 +138,7 @@
           </form>
         </div>
 
-        <aside class="cite-drawer" id="citationPanel" hidden>
+        <aside class="cite-drawer" id="citationPanel" aria-label="引用片段" hidden>
           <div class="cp-head">
             <strong>引用片段</strong>
             <button class="icon-btn sm" id="cpClose" aria-label="关闭引用面板">
@@ -142,18 +153,17 @@
     <!-- 作业 -->
     <div class="view" id="view-assignments" hidden>
       <div class="view-head">
-        <div class="ai-label">AI 预批改 · 教师复核生效</div>
-        <h1>作业</h1>
-        <p class="hint">客观题按规则判分，主观题由 AI 辅助批改。成绩以教师复核发布的结果为准。</p>
+        <h1>课程作业</h1>
+        <p class="hint">查看课程任务和评分标准，成绩以教师复核发布的结果为准。</p>
       </div>
       <div class="split">
         <div class="pane pane-list">
-          <div class="pane-head">作业列表</div>
+          <div class="pane-head">作业列表<span class="count" id="assignmentCount"></span></div>
           <div id="assignmentList" class="list"></div>
         </div>
         <div class="pane pane-detail">
-          <div class="pane-head">详情 / 提交</div>
-          <div id="assignmentDetail" class="detail"><p class="muted">从左侧选择一个作业。</p></div>
+          <div class="pane-head">作业详情</div>
+          <div id="assignmentDetail" class="detail"></div>
         </div>
       </div>
     </div>
@@ -161,13 +171,12 @@
     <!-- 学情 -->
     <div class="view" id="view-analytics" hidden>
       <div class="view-head">
-        <div class="ai-label">规则确定 · 结果可复现</div>
         <h1>学情分析</h1>
-        <p class="hint">掌握度按知识点与章节两级呈现，数据可下钻到原始作答记录。</p>
+        <p class="hint">按章节和知识点查看掌握度，回顾原始作答记录。</p>
       </div>
-      <div class="segmented" id="analyticsTabs" role="tablist">
-        <button class="seg" id="btnMastery" data-kind="mastery">查看掌握度</button>
-        <button class="seg" id="btnReport" data-kind="report">个人学情报告</button>
+      <div class="segmented" id="analyticsTabs" role="group" aria-label="学情视图">
+        <button class="seg" id="btnMastery" data-kind="mastery">掌握度</button>
+        <button class="seg" id="btnReport" data-kind="report">个人报告</button>
         <button class="seg" id="btnMistakes" data-kind="mistakes">错题本</button>
       </div>
       <div id="classFilter" hidden>
@@ -181,18 +190,17 @@
     <!-- 批改复核 -->
     <div class="view" id="view-review" hidden>
       <div class="view-head">
-        <div class="ai-label warn">AI 预批改，以教师复核为准</div>
         <h1>批改复核</h1>
-        <p class="hint">AI 预批改结果需教师逐条确认；修改前后差异留痕，确认后成绩才对学生可见。</p>
+        <p class="hint">逐项核对 AI 预批改结果，保存复核并发布后，学生才能看到成绩。</p>
       </div>
       <div class="split">
         <div class="pane pane-list">
-          <div class="pane-head">待复核提交</div>
+          <div class="pane-head">作业列表<span class="count" id="reviewCount"></span></div>
           <div id="reviewList" class="list"><p class="muted">选择作业后加载。</p></div>
         </div>
         <div class="pane pane-detail">
-          <div class="pane-head">复核面板</div>
-          <div id="reviewPanel" class="detail"><p class="muted">从左侧选择一份提交。</p></div>
+          <div class="pane-head">提交与复核</div>
+          <div id="reviewPanel" class="detail"></div>
         </div>
       </div>
     </div>
@@ -200,9 +208,13 @@
     <!-- 内容审核 -->
     <div class="view" id="view-moderation" hidden>
       <div class="view-head">
-        <div class="ai-label">审核通过后才可展示</div>
         <h1>内容审核</h1>
-        <p class="hint">审核队列中的内容对用户不可见，审核通过后才可展示。</p>
+        <p class="hint">审核命中规则的内容，只有通过后才会向用户展示。</p>
+      </div>
+      <div class="segmented" id="moderationTabs" role="group" aria-label="审核状态">
+        <button class="seg" data-kind="PENDING">待审核</button>
+        <button class="seg" data-kind="APPROVED">已通过</button>
+        <button class="seg" data-kind="REJECTED">已驳回</button>
       </div>
       <div id="moderationBody"></div>
     </div>
@@ -210,11 +222,10 @@
     <!-- 运营审计 -->
     <div class="view" id="view-ops" hidden>
       <div class="view-head">
-        <div class="ai-label">调用可观测 · 操作可追溯</div>
         <h1>运营与审计</h1>
-        <p class="hint">按机构与课程统计调用量、Token 消耗与成本；审计日志记录登录、导出、批改修改等操作。</p>
+        <p class="hint">查看平台模型用量、运行状态和关键操作记录。</p>
       </div>
-      <div class="segmented" id="opsTabs" role="tablist">
+      <div class="segmented" id="opsTabs" role="group" aria-label="运营视图">
         <button class="seg" id="btnUsage" data-kind="usage">调用量与成本</button>
         <button class="seg" id="btnAudit" data-kind="audit">审计日志</button>
         <button class="seg" id="btnLlmStatus" data-kind="llm">模型状态</button>
@@ -224,7 +235,7 @@
   </main>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

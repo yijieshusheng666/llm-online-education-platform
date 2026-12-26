@@ -83,5 +83,8 @@ def test_index_with_invalid_cookie_degrades(client):
 
 
 def test_static_assets_served(client):
-    for path in ["/static/app.css", "/static/app.js"]:
-        assert client.get(path).status_code == 200, path
+    for asset in ["app.css", "app.js", "mark.svg", "campus.svg", "flight.svg"]:
+        response = client.get(f"/static/{asset}")
+        assert response.status_code == 200, asset
+        if asset.endswith(".svg"):
+            assert response.headers["content-type"].startswith("image/svg+xml")
