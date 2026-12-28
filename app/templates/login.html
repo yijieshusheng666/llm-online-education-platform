@@ -41,66 +41,33 @@
           <span>登录</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
         </button>
       </form>
-      <div class="demo-accounts">
-        <div class="demo-heading"><h3>演示账号</h3><span class="tiny">选择角色自动填入账号和密码</span></div>
-        <div class="chips" id="demoChips"></div>
-        <p class="tiny">演示密码 <code>Demo@12345</code></p>
-      </div>
     </div>
   </section>
 </main>
 <script>
-const DEMOS = [
-  ["student01", "学生", "M2 9l10-5 10 5-10 5zM6 12v5q6 5 12 0v-5m4-3v7"],
-  ["teacher01", "教师", "M3 17V4h18v13H3zm9 0v4m-5 0h10M7 12l3-3 3 2 4-4"],
-  ["assistant01", "助教", "M12 7q-4-4-10-2v14q6-2 10 1 4-3 10-1V5q-6-2-10 2v13"],
-  ["courseadmin", "课程管理员", "M3 4h7v7H3zm11 0h7v7h-7zM3 15h7v6H3zm11 3h7m-3.5-3.5v7"],
-  ["moderator01", "内容审核员", "M12 2l8 4v5q0 7-8 11-8-4-8-11V6zM8 12l3 3 5-6"],
-  ["admin", "平台管理员", "M3 7h10m4 0h4M3 17h4m4 0h10M13 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"],
-];
-const chips = document.getElementById("demoChips");
+const form = document.getElementById("loginForm");
 const account = document.getElementById("account");
 const password = document.getElementById("password");
 const submit = document.getElementById("btnLogin");
 const error = document.getElementById("loginErr");
-function selectDemo(selected) {
-  for (const chip of chips.children) chip.setAttribute("aria-pressed", String(chip === selected));
-  error.textContent = "";
-}
-DEMOS.forEach(([acc, role, path]) => {
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = "chip";
-  b.setAttribute("aria-pressed", "false");
-  b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg><b>${role}</b><small>${acc}</small>`;
-  b.onclick = () => {
-    if (submit.disabled) return;
-    account.value = acc;
-    password.value = "Demo@12345";
-    selectDemo(b);
-    submit.focus({preventScroll: true});
-  };
-  chips.appendChild(b);
-});
-document.getElementById("loginForm").oninput = () => selectDemo(null);
+form.oninput = () => { error.textContent = ""; };
 
 document.getElementById("btnPwd").onclick = () => {
-  const pwd = document.getElementById("password");
-  const show = pwd.type === "password";
-  pwd.type = show ? "text" : "password";
+  const show = password.type === "password";
+  password.type = show ? "text" : "password";
   document.getElementById("btnPwd").setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
   document.getElementById("btnPwd").setAttribute("aria-pressed", String(show));
 };
 
-document.getElementById("loginForm").addEventListener("submit", async (e) => {
+form.addEventListener("submit", async (e) => {
   e.preventDefault();
   if (submit.disabled) return;
   error.textContent = "";
   submit.disabled = true;
   submit.firstElementChild.textContent = "登录中…";
   const fd = new FormData();
-  fd.append("account", document.getElementById("account").value.trim());
-  fd.append("password", document.getElementById("password").value);
+  fd.append("account", account.value.trim());
+  fd.append("password", password.value);
   try {
     const res = await fetch("/api/auth/login", { method: "POST", body: fd });
     const j = await res.json();

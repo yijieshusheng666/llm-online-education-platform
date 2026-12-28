@@ -44,13 +44,18 @@ def test_pages_render(client, path: str):
     assert "{{" not in r.text
 
 
-def test_login_page_has_demo_accounts(client):
-    """/login 需给出演示账号以便验收。"""
-    text = client.get("/login").text
+def test_login_page_excludes_demo_credentials(client):
+    """检查实际返回的 HTML 和脚本，避免仅通过样式隐藏演示凭据。"""
+    from scripts.seed import DEMO_PASSWORD
 
-    for account in ["student01", "teacher01", "assistant01", "courseadmin",
-                    "moderator01", "admin"]:
-        assert account in text, f"登录页缺少演示账号 {account}"
+    text = client.get("/login").text
+    assert 'autocomplete="username"' in text
+    assert 'autocomplete="current-password"' in text
+    assert 'id="btnLogin"' in text
+
+    for marker in ["演示账号", "演示密码", "demoChips", "selectDemo", DEMO_PASSWORD,
+                   "student01", "teacher01", "assistant01", "courseadmin", "moderator01", "admin"]:
+        assert marker not in text
 
 
 def test_index_without_cookie_renders(client):

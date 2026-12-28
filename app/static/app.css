@@ -37,7 +37,7 @@ h3{font-size:16px}
 .primary,.ghost{padding:0 18px;min-height:40px;border:1px solid transparent}
 .primary{background:var(--brand);color:white;box-shadow:0 2px 5px #2244ae24}
 .primary:enabled:hover{background:var(--brand-2);box-shadow:0 4px 10px #2244ae2e}
-.primary:enabled:active,.ghost:enabled:active,.chip:active{transform:translateY(1px)}
+.primary:enabled:active,.ghost:enabled:active{transform:translateY(1px)}
 .ghost,.segmented{border:1px solid var(--line);background:white;color:var(--text-2)}
 .ghost:enabled:hover,.icon-btn:hover,.link-btn:hover,.seg:hover{color:var(--brand);background:var(--brand-soft);border-color:var(--brand-line)}
 .ghost.mini,.primary.sm,.link-btn{font-size:13px;min-height:32px;padding:4px 11px;border-radius:7px}
@@ -88,23 +88,6 @@ textarea.control{display:block;resize:vertical;min-height:95px}
 #btnPwd[aria-pressed=false] .slash{display:none}
 .login-form .primary{min-height:50px;font-size:16px;margin-top:26px;gap:10px;border-radius:11px;box-shadow:0 5px 14px #234fd627}
 .err:not(:empty){font-size:13px;margin-top:12px;color:var(--danger)}
-.demo-accounts{margin-top:32px;padding-top:24px;border-top:1px solid var(--line)}
-.demo-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}
-.demo-heading h3{font-size:14px}
-.demo-accounts p{margin-top:14px;text-align:center}
-.demo-accounts code{font-size:13px;padding-left:4px}
-.chips{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
-.chip{--tile:#3159cc;border:1px solid var(--line);border-radius:12px;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:11px 0 9px;background:#fbfcff;position:relative}
-.chip:nth-child(2),.suggest:nth-child(2){--tile:#008569}
-.chip:nth-child(3),.suggest:nth-child(3){--tile:#9150c5}
-.chip:nth-child(4),.suggest:nth-child(4){--tile:#bc630e}
-.chip:nth-child(5){--tile:#08769d}
-.chip:nth-child(6){--tile:#596785}
-.chip svg{color:var(--tile);margin-bottom:5px;width:21px;height:21px}
-.chip b{font-size:13px;font-weight:600}
-.chip small{color:var(--muted);font-size:12px}
-.chip:hover,.chip[aria-pressed=true]{border-color:var(--brand);box-shadow:var(--ring);background:#f2f6ff}
-.chip[aria-pressed=true]::before{content:"✓";font-weight:bold;position:absolute;top:4px;right:8px;color:var(--brand)}
 
 /* 工作区导航 */
 .app{display:grid;grid-template-columns:var(--sidebar-w) minmax(0,1fr);grid-template-rows:70px minmax(0,1fr);height:100vh;height:100dvh;overflow:hidden}
@@ -175,6 +158,9 @@ textarea.control{display:block;resize:vertical;min-height:95px}
 .suggest b{font-size:15px;margin-bottom:2px}
 .suggest span span{font-size:13px;color:var(--muted)}
 .suggest svg{width:42px;height:42px;padding:10px;border-radius:12px;color:var(--tile);background:color-mix(in srgb,var(--tile) 10%,white)}
+.suggest:nth-child(2){--tile:#008569}
+.suggest:nth-child(3){--tile:#9150c5}
+.suggest:nth-child(4){--tile:#bc630e}
 .suggest::after{content:"↗";color:#8190b0;font:18px/1 var(--font);margin-left:auto}
 .suggest:hover{border-color:#adc1fd;transform:translateY(-2px);box-shadow:0 5px 18px #2243ac12}
 .suggest:hover::after{color:var(--brand)}
@@ -384,11 +370,8 @@ td.mono{min-width:10em;white-space:pre-wrap}
   .scene-title h1{font-size:13px;letter-spacing:.09em;color:#536d9f}
   .login-panel{padding:30px 6% max(22px,env(safe-area-inset-bottom))}
   .login-card h2{font-size:26px}
-  .login-form,.demo-accounts{margin-top:22px}
+  .login-form{margin-top:22px}
   .login-form label{margin-top:15px}
-  .demo-accounts{padding-top:20px}
-  .chips{gap:8px}
-  .chip small{font-size:11px}
   .topbar{gap:7px}
   .kb-status{font-size:0;gap:0}
   .course-context{gap:10px}
@@ -470,13 +453,11 @@ td.mono{min-width:10em;white-space:pre-wrap}
   .scene-title{margin-top:32px}
   .login-panel{padding-block:20px}
   .login-form label{margin-top:12px}
-  .login-form,.demo-accounts{margin-top:18px}
-  .demo-accounts{padding-top:17px}
+  .login-form{margin-top:18px}
 }
 @media(max-width:365px){
   .login-scene .campus{width:36%}
   .trend-labels{font-size:10px}
-  .chip b{font-size:12px}
 }
 @media(max-width:760px) and (max-height:760px){
   .scene-title{margin-top:0}
